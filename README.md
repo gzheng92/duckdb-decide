@@ -21,7 +21,8 @@ provider credentials before evaluating rows; see [Setting API keys](#setting-api
 TypeSafe Jev, provider files, `decision_providers()`, and per-provider secret
 scopes need extension 0.2.1 or later. `decision_choice_detail`,
 `decision_score_detail`, `decisions_concurrency`, and per-provider request limits
-need 0.2.2 or later. `decision_dry_run` and option descriptions as a `MAP` need 0.2.3 or later. Check your installed version with
+need 0.2.2 or later. `decision_dry_run` and option descriptions as a `MAP` need
+0.2.3 or later. Check your installed version with
 `SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'decide';`
 and run `UPDATE EXTENSIONS (decide);` to pick up the latest community build.
 
@@ -256,7 +257,7 @@ SELECT decision_choice(body, 'Which team?',
 Map keys are the labels, in the order written; a NULL description uses the label.
 
 Any top-level NULL argument produces SQL NULL without making a request. Empty,
-duplicate, or NULL option labels are errors. Typed functions raise an error on
+duplicate, or NULL option labels, and empty-string descriptions, are errors. Typed functions raise an error on
 refusal instead of turning it into false or zero. `decision_answers` preserves
 refusal objects alongside successful answers. 
 The detail functions return the same answer as `decision_choice` and

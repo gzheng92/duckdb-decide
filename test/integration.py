@@ -232,7 +232,9 @@ try:
     assert all(q['choices'][0]['description'] == 'Alpha' for q in requests[-1]['questions'])
     run("SELECT decision_choice('x','Q', MAP {'a':'','b':'B'})", fail='Descriptions must be nonempty strings')
     run("SELECT decision_choice('x','Q', MAP {'only':'One'})", fail='OpenAI Decisions needs at least 2 choices')
+    before = len(requests)
     assert run("SELECT decision_choice('x','Q',NULL) AS v")[0]['v'] is None
+    assert len(requests) == before
     assert run("SELECT decision_prob(p,'Relevant?') AS v FROM (SELECT 'patent' AS title) p")[0]['v'] == .8
     assert 'title' in requests[-1]['input']
     before = len(requests)

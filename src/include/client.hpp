@@ -87,8 +87,8 @@ inline Json Question(const std::string &type, const std::string &instructions, c
         for (const auto &label : labels) {
             const Json &given = descriptions.is_null() ? Json(nullptr) : descriptions[at];
             at++;
-            if (!given.is_null() && (!given.is_string() || given.get<std::string>().empty())) throw std::runtime_error("Descriptions must be nonempty strings");
             if (!label.is_string() || label.get<std::string>().empty()) throw std::runtime_error("Labels must be nonempty strings");
+            if (!given.is_null() && (!given.is_string() || given.get<std::string>().empty())) throw std::runtime_error("Descriptions must be nonempty strings");
             for (const auto &option : options) if (option[type == "choice" ? "value" : "label"] == label) throw std::runtime_error("Labels must be unique");
             options.push_back({{type == "choice" ? "value" : "label", label}, {"description", given.is_null() ? label : given}});
         }

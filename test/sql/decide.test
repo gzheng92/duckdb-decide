@@ -98,7 +98,6 @@ SELECT decision_prob('x', 'Q');
 ----
 Permission Error: Decisions requires external access
 
-
 query III
 SELECT decision_choice(NULL, 'Q', MAP {'a':'A','b':'B'}) IS NULL,
        decision_score('x', 'Q', NULL::MAP(VARCHAR, VARCHAR)) IS NULL,
@@ -108,5 +107,16 @@ true	true	true
 
 query I
 SELECT typeof(decision_choice_detail(NULL, 'Q', MAP {'a':'A'}));
+----
+STRUCT(choice VARCHAR, confidence DOUBLE, probabilities MAP(VARCHAR, DOUBLE), model VARCHAR)
+
+query II
+SELECT decision_choice_detail('x', 'Q', NULL) IS NULL,
+       decision_score_detail('x', 'Q', NULL) IS NULL;
+----
+true	true
+
+query I
+SELECT typeof(decision_choice_detail('x', 'Q', NULL));
 ----
 STRUCT(choice VARCHAR, confidence DOUBLE, probabilities MAP(VARCHAR, DOUBLE), model VARCHAR)
