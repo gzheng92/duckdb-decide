@@ -21,7 +21,7 @@ provider credentials before evaluating rows; see [Setting API keys](#setting-api
 TypeSafe Jev, provider files, `decision_providers()`, and per-provider secret
 scopes need extension 0.2.1 or later. `decision_choice_detail`,
 `decision_score_detail`, `decisions_concurrency`, and per-provider request limits
-need 0.2.2 or later. `decision_dry_run` needs 0.2.3 or later. Check your installed version with
+need 0.2.2 or later. `decision_dry_run` and option descriptions as a `MAP` need 0.2.3 or later. Check your installed version with
 `SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'decide';`
 and run `UPDATE EXTENSIONS (decide);` to pick up the latest community build.
 
@@ -241,12 +241,19 @@ small C++ class registered in `WireFormats()` in `src/include/providers.hpp`.
 | --- | --- |
 | `decision(input, question[, threshold])` | BOOLEAN, probability >= threshold (default 0.5) |
 | `decision_prob(input, question)` | DOUBLE, probability the condition is true |
-| `decision_choice(input, question, labels)` | VARCHAR, one supplied label |
-| `decision_score(input, question, ordered_labels)` | DOUBLE, weighted level index starting at 0 |
-| `decision_choice_detail(input, question, labels)` | STRUCT(choice, confidence, probabilities, model) |
-| `decision_score_detail(input, question, ordered_labels)` | STRUCT(score, confidence, probabilities, model) |
+| `decision_choice(input, question, labels \| MAP(label, description))` | VARCHAR, one supplied label |
+| `decision_score(input, question, ordered_labels \| MAP(label, description))` | DOUBLE, weighted level index starting at 0 |
+| `decision_choice_detail(input, question, labels \| MAP(label, description))` | STRUCT(choice, confidence, probabilities, model) |
+| `decision_score_detail(input, question, ordered_labels \| MAP(label, description))` | STRUCT(score, confidence, probabilities, model) |
 | `decision_answers(input, questions_json)` | VARCHAR containing the answers JSON array |
 | `decision_dry_run(query[, price_per_million_tokens := ..., seconds_per_request := ...])` | Table with one row: what `query` would send; see [Dry run](#dry-run) |
+
+```sql
+SELECT decision_choice(body, 'Which team?',
+  MAP {'support': 'Faulty products', 'billing': 'Payments and refunds'});
+```
+
+Map keys are the labels, in the order written; a NULL description uses the label.
 
 Any top-level NULL argument produces SQL NULL without making a request. Empty,
 duplicate, or NULL option labels are errors. Typed functions raise an error on
@@ -281,8 +288,7 @@ FROM d;
 Pick the cutoffs from labeled examples; confidence describes the spread of the
 answer, not whether it is correct.
 
-For option descriptions and multiple
-independent questions about a shared input, pass the documented questions array:
+For multiple independent questions about a shared input, pass the documented questions array:
 
 ```sql
 SELECT decision_answers('A customer reports a broken screen.', '[
