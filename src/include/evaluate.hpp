@@ -8,6 +8,8 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace decide {
@@ -165,6 +167,207 @@ inline BinaryResult EvaluateBinaryDecisions(const std::vector<bool> &labels, con
         }
     }
     detail::FillMeasures(r, tp, fp, fn, tn);
+    return r;
+}
+
+struct LabelStats {
+    std::string label;
+    size_t support, predicted;
+    std::optional<double> precision, recall;
+};
+
+struct Cell {
+    std::string human, model;
+    size_t n;
+};
+
+struct RoutingRow {
+    double min_confidence, coverage;
+    std::optional<double> agreement;
+};
+
+struct ChoiceResult {
+    size_t n = 0;
+    std::optional<double> agreement, kappa;
+    std::vector<LabelStats> per_label;              // one per entry of `labels`, list order
+    std::vector<Cell> confusion;                    // nonzero cells, labels order (human, then model)
+    std::optional<std::vector<RoutingRow>> routing; // nullopt when confidence is null
+};
+
+struct ScoreResult {
+    size_t n = 0;
+    std::optional<double> exact_agreement, within_one, mean_abs_error, weighted_kappa;
+    std::vector<Cell> confusion; // by level label, nonzero, level order
+};
+
+namespace detail {
+
+// Maps each name to its position. Throws `error` when the list is too short or has duplicates.
+inline std::unordered_map<std::string, size_t> IndexNames(const std::vector<std::string> &names, size_t min_size,
+                                                          const char *error) {
+    std::unordered_map<std::string, size_t> index;
+    if (names.size() < min_size) {
+        throw std::invalid_argument(error);
+    }
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (!index.emplace(names[i], i).second) {
+            throw std::invalid_argument(error);
+        }
+    }
+    return index;
+}
+
+inline size_t Lookup(const std::unordered_map<std::string, size_t> &index, const std::string &name,
+                     const char *prefix, const char *suffix) {
+    auto it = index.find(name);
+    if (it == index.end()) {
+        throw std::invalid_argument(std::string(prefix) + " '" + name + "' is not one of the " + suffix);
+    }
+    return it->second;
+}
+
+} // namespace detail
+
+inline ChoiceResult EvaluateChoice(const std::vector<std::string> &labels, const std::vector<std::string> &human,
+                                   const std::vector<std::string> &model, const std::vector<double> *confidence = nullptr) {
+    const auto index = detail::IndexNames(labels, 1, "Labels must be nonempty and unique");
+    if (human.size() != model.size() || (confidence && confidence->size() != human.size())) {
+        throw std::invalid_argument("Labels and predictions must have the same length");
+    }
+    const size_t n = human.size();
+    const size_t K = labels.size();
+    std::vector<size_t> h(n), m(n);
+    for (size_t i = 0; i < n; ++i) {
+        h[i] = detail::Lookup(index, human[i], "Label", "labels");
+        m[i] = detail::Lookup(index, model[i], "Prediction", "labels");
+        if (confidence && !((*confidence)[i] >= 0.0 && (*confidence)[i] <= 1.0)) {
+            throw std::invalid_argument("Confidence must be between 0 and 1");
+        }
+    }
+
+    ChoiceResult r;
+    r.n = n;
+    for (size_t k = 0; k < K; ++k) {
+        r.per_label.push_back({labels[k], 0, 0, std::nullopt, std::nullopt});
+    }
+    if (n == 0) {
+        return r;
+    }
+    std::vector<size_t> matrix(K * K, 0);
+    size_t correct = 0;
+    for (size_t i = 0; i < n; ++i) {
+        matrix[h[i] * K + m[i]]++;
+        r.per_label[h[i]].support++;
+        r.per_label[m[i]].predicted++;
+        correct += h[i] == m[i] ? 1 : 0;
+    }
+    const double dn = static_cast<double>(n);
+    const double po = static_cast<double>(correct) / dn;
+    double pe = 0;
+    for (size_t k = 0; k < K; ++k) {
+        auto &ls = r.per_label[k];
+        const size_t tp = matrix[k * K + k];
+        if (ls.predicted > 0) {
+            ls.precision = static_cast<double>(tp) / static_cast<double>(ls.predicted);
+        }
+        if (ls.support > 0) {
+            ls.recall = static_cast<double>(tp) / static_cast<double>(ls.support);
+        }
+        pe += (static_cast<double>(ls.support) / dn) * (static_cast<double>(ls.predicted) / dn);
+    }
+    r.agreement = po;
+    if (pe != 1.0) {
+        r.kappa = (po - pe) / (1 - pe);
+    }
+    for (size_t a = 0; a < K; ++a) {
+        for (size_t b = 0; b < K; ++b) {
+            if (matrix[a * K + b] > 0) {
+                r.confusion.push_back({labels[a], labels[b], matrix[a * K + b]});
+            }
+        }
+    }
+    if (confidence) {
+        std::vector<RoutingRow> rows;
+        for (int c = 0; c < 10; ++c) {
+            const double cutoff = c / 10.0;
+            size_t kept = 0, kept_correct = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if ((*confidence)[i] >= cutoff) {
+                    kept++;
+                    kept_correct += h[i] == m[i] ? 1 : 0;
+                }
+            }
+            RoutingRow row{cutoff, static_cast<double>(kept) / dn, std::nullopt};
+            if (kept > 0) {
+                row.agreement = static_cast<double>(kept_correct) / static_cast<double>(kept);
+            }
+            rows.push_back(row);
+        }
+        r.routing = std::move(rows);
+    }
+    return r;
+}
+
+inline ScoreResult EvaluateScore(const std::vector<std::string> &levels, const std::vector<std::string> &human,
+                                 const std::vector<double> &scores) {
+    const auto index = detail::IndexNames(levels, 2, "Levels must be nonempty, unique, and at least 2");
+    if (human.size() != scores.size()) {
+        throw std::invalid_argument("Labels and predictions must have the same length");
+    }
+    const size_t n = human.size();
+    const size_t K = levels.size();
+    const double top = static_cast<double>(K - 1);
+    std::vector<size_t> h(n), m(n);
+    for (size_t i = 0; i < n; ++i) {
+        h[i] = detail::Lookup(index, human[i], "Label", "levels");
+        if (!(scores[i] >= 0.0 && scores[i] <= top)) {
+            throw std::invalid_argument("Score must be between 0 and " + std::to_string(K - 1));
+        }
+        m[i] = static_cast<size_t>(std::floor(scores[i] + 0.5));
+        if (m[i] > K - 1) {
+            m[i] = K - 1;
+        }
+    }
+
+    ScoreResult r;
+    r.n = n;
+    if (n == 0) {
+        return r;
+    }
+    std::vector<size_t> matrix(K * K, 0);
+    std::vector<size_t> hc(K, 0), mc(K, 0);
+    size_t exact = 0, near = 0;
+    double abs_err = 0;
+    for (size_t i = 0; i < n; ++i) {
+        matrix[h[i] * K + m[i]]++;
+        hc[h[i]]++;
+        mc[m[i]]++;
+        const size_t d = h[i] > m[i] ? h[i] - m[i] : m[i] - h[i];
+        exact += d == 0 ? 1 : 0;
+        near += d <= 1 ? 1 : 0;
+        abs_err += std::fabs(scores[i] - static_cast<double>(h[i]));
+    }
+    const double dn = static_cast<double>(n);
+    r.exact_agreement = static_cast<double>(exact) / dn;
+    r.within_one = static_cast<double>(near) / dn;
+    r.mean_abs_error = abs_err / dn;
+
+    // Quadratic weights (i-j)^2/(K-1)^2.
+    double observed = 0, expected = 0;
+    for (size_t a = 0; a < K; ++a) {
+        for (size_t b = 0; b < K; ++b) {
+            const double d = static_cast<double>(a > b ? a - b : b - a);
+            const double w = d * d / (top * top);
+            observed += w * static_cast<double>(matrix[a * K + b]) / dn;
+            expected += w * (static_cast<double>(hc[a]) / dn) * (static_cast<double>(mc[b]) / dn);
+            if (matrix[a * K + b] > 0) {
+                r.confusion.push_back({levels[a], levels[b], matrix[a * K + b]});
+            }
+        }
+    }
+    if (expected != 0) {
+        r.weighted_kappa = 1 - observed / expected;
+    }
     return r;
 }
 
