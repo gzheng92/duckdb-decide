@@ -76,16 +76,21 @@ inline void Validate(const Config &c) {
         if (!std::regex_match(it->second, std::regex(param.pattern))) throw std::runtime_error("Invalid " + param.name + " for " + s.display_name);
     }
 }
-inline Json Question(const std::string &type, const std::string &instructions, const Json &labels = nullptr) {
+inline Json Question(const std::string &type, const std::string &instructions, const Json &labels = nullptr, const Json &descriptions = nullptr) {
     if (instructions.empty()) throw std::runtime_error("Question must not be empty");
     Json q = {{"type", type}, {"name", "decision"}, {"instructions", instructions}};
     if (type == "choice" || type == "score") {
         if (!labels.is_array() || labels.size() < (type == "score" ? 2u : 1u)) throw std::runtime_error("Insufficient choices or score levels");
+        if (!descriptions.is_null() && (!descriptions.is_array() || descriptions.size() != labels.size())) throw std::runtime_error("Descriptions must match labels");
         Json options = Json::array();
+        size_t at = 0;
         for (const auto &label : labels) {
+            const Json &given = descriptions.is_null() ? Json(nullptr) : descriptions[at];
+            at++;
+            if (!given.is_null() && (!given.is_string() || given.get<std::string>().empty())) throw std::runtime_error("Descriptions must be nonempty strings");
             if (!label.is_string() || label.get<std::string>().empty()) throw std::runtime_error("Labels must be nonempty strings");
             for (const auto &option : options) if (option[type == "choice" ? "value" : "label"] == label) throw std::runtime_error("Labels must be unique");
-            options.push_back({{type == "choice" ? "value" : "label", label}, {"description", label}});
+            options.push_back({{type == "choice" ? "value" : "label", label}, {"description", given.is_null() ? label : given}});
         }
         q[type == "choice" ? "choices" : "levels"] = options;
     }
