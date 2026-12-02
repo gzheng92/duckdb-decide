@@ -235,6 +235,8 @@ try:
     run("SELECT decision_eval_binary(l,p) FROM (VALUES (true,'NaN'::DOUBLE),(false,0.2),(true,0.7)) t(l,p)", fail='Prediction must be between 0 and 1')
     run("SELECT decision_eval_choice(h,m,['a','b'],c) FROM (VALUES ('a','a','NaN'::DOUBLE),('b','a',0.2),('b','b',0.7)) t(h,m,c)", fail='Confidence must be between 0 and 1')
     run("SELECT decision_eval_score(h,s,['low','mid','high']) FROM (VALUES ('low','NaN'::DOUBLE),('mid',0.2),('high',1.7)) t(h,s)", fail='Score must be between 0 and 2')
+    run("SELECT decision_eval_score(h,s,['only']) FROM (VALUES ('only','NaN'::DOUBLE),('only',0.2)) t(h,s)", fail='Levels must be nonempty, unique, and at least 2')
+    run("SELECT decision_eval_choice(h,m,['a','a']) FROM (VALUES ('a','a')) t(h,m)", fail='Labels must be nonempty and unique')
     run("SELECT decision_eval_binary(l,p,p) FROM (VALUES (true,0.5)) t(l,p)", fail='threshold must be a constant')
     assert run("SELECT decision('yes','Is it true?') AS v")[0]['v'] is True
     assert run("SELECT decision('yes','Is it true?',.9) AS v")[0]['v'] is False

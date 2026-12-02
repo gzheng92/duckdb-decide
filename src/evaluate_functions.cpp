@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <set>
 
 // SQL aggregates over the math in evaluate.hpp. Each state keeps the non-NULL rows; finalize sorts them (so that
 // results do not depend on row order or on how parallel states were combined) and calls the header.
@@ -50,6 +51,11 @@ static std::vector<std::string> NameList(BindAggregateFunctionInput &input, idx_
     return names;
 }
 
+static void CheckNames(const std::vector<std::string> &names, size_t min_size, const char *message) {
+    std::set<std::string> seen(names.begin(), names.end());
+    if (names.size() < min_size || seen.size() != names.size()) throw InvalidInputException("Decisions: %s", message);
+}
+
 static unique_ptr<FunctionData> BindBinary(BindAggregateFunctionInput &input) {
     auto data = make_uniq<EvalBindData>();
     if (input.GetArguments().size() == 3) {
@@ -63,6 +69,7 @@ static unique_ptr<FunctionData> BindBinary(BindAggregateFunctionInput &input) {
 static unique_ptr<FunctionData> BindChoice(BindAggregateFunctionInput &input) {
     auto data = make_uniq<EvalBindData>();
     data->names = NameList(input, 2, "labels");
+    CheckNames(data->names, 1, "Labels must be nonempty and unique");
     data->has_confidence = input.GetArguments().size() == 4;
     return std::move(data);
 }
@@ -70,6 +77,7 @@ static unique_ptr<FunctionData> BindChoice(BindAggregateFunctionInput &input) {
 static unique_ptr<FunctionData> BindScore(BindAggregateFunctionInput &input) {
     auto data = make_uniq<EvalBindData>();
     data->names = NameList(input, 2, "levels");
+    CheckNames(data->names, 2, "Levels must be nonempty, unique, and at least 2");
     return std::move(data);
 }
 
@@ -332,7 +340,7 @@ static Value Compute(const ChoiceRows &rows, bool confidence, const EvalBindData
 }
 
 static Value Compute(const ScoreRows &rows, bool, const EvalBindData &data) {
-    if (data.names.size() >= 2) RequireFinite(rows.scores, "Score must be between 0 and " + std::to_string(data.names.size() - 1));
+    RequireFinite(rows.scores, "Score must be between 0 and " + std::to_string(data.names.size() - 1));
     auto order = Order(rows.human.size(), [&](size_t a, size_t b) {
         return std::make_pair(rows.human[a], rows.scores[a]) < std::make_pair(rows.human[b], rows.scores[b]);
     });
