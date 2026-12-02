@@ -293,8 +293,16 @@ static std::vector<size_t> Order(size_t n, LESS less) {
     return order;
 }
 
+// NaN breaks the strict weak ordering std::sort needs, so non-finite values are rejected before sorting,
+// with the header's messages.
+static void RequireFinite(const std::vector<double> &values, const std::string &message) {
+    for (double v : values)
+        if (!std::isfinite(v)) throw std::invalid_argument(message);
+}
+
 static Value Compute(const BinaryRows &rows, bool decisions, const EvalBindData &data) {
     BinaryResult r;
+    if (!decisions) RequireFinite(rows.probs, "Prediction must be between 0 and 1");
     if (decisions) {
         auto order = Order(rows.labels.size(), [&](size_t a, size_t b) {
             return std::make_pair(bool(rows.labels[a]), bool(rows.decisions[a])) < std::make_pair(bool(rows.labels[b]), bool(rows.decisions[b]));
@@ -310,6 +318,7 @@ static Value Compute(const BinaryRows &rows, bool decisions, const EvalBindData 
 }
 
 static Value Compute(const ChoiceRows &rows, bool confidence, const EvalBindData &data) {
+    RequireFinite(rows.confidence, "Confidence must be between 0 and 1");
     auto order = Order(rows.human.size(), [&](size_t a, size_t b) {
         if (rows.human[a] != rows.human[b]) return rows.human[a] < rows.human[b];
         if (rows.model[a] != rows.model[b]) return rows.model[a] < rows.model[b];
@@ -323,6 +332,7 @@ static Value Compute(const ChoiceRows &rows, bool confidence, const EvalBindData
 }
 
 static Value Compute(const ScoreRows &rows, bool, const EvalBindData &data) {
+    if (data.names.size() >= 2) RequireFinite(rows.scores, "Score must be between 0 and " + std::to_string(data.names.size() - 1));
     auto order = Order(rows.human.size(), [&](size_t a, size_t b) {
         return std::make_pair(rows.human[a], rows.scores[a]) < std::make_pair(rows.human[b], rows.scores[b]);
     });
