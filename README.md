@@ -444,17 +444,25 @@ Here `firm_preds` has `variant`, `human_green` (BOOLEAN) and `prob` (the saved
 `decision_prob` result):
 
 ```sql
--- One row per firm and setup, with the human's judgment alongside the model's.
-SELECT variant, e.n, e.kappa, e.agreement, e.best_threshold, e.precision, e.recall
-FROM (SELECT variant, decision_eval_binary(human_green, prob) AS e FROM firm_preds GROUP BY variant);
+-- One row per setup, scored at the same fixed cutoff so the variants are comparable.
+SELECT variant, e.n, e.kappa, e.agreement, e.precision, e.recall
+FROM (SELECT variant, decision_eval_binary(human_green, prob, 0.5) AS e FROM firm_preds GROUP BY variant);
 ```
 
-`decision_eval_binary` returns one STRUCT per group. `best_threshold` is the
-cutoff with the most agreement (ties go to the one nearest 0.5, the default of
-`decision`), and `agreement`, `kappa`, `precision`, and `recall` are measured at
-it. Pass your own cutoff as a third argument to measure there instead, as in
-`decision_eval_binary(human_green, prob, 0.5)`; `best_threshold` is still
-reported. If you saved `decision()` results, pass the BOOLEAN instead of the
+`decision_eval_binary` returns one STRUCT per group. With a third argument, as
+above, `agreement`, `kappa`, `precision`, and `recall` are measured at that
+cutoff, which is what you want when comparing setups. Without it they are
+measured at `best_threshold`, the cutoff with the most agreement on these same
+rows. Treat `best_threshold` as a suggested cutoff for `decision()`, not as a
+fair score for comparing variants: it is chosen and scored on the same rows, so
+it is optimistic.
+
+The rule is exact. A row with `prob >= t` counts as yes. Among the cutoffs with
+the highest agreement, ties go to the one closest to 0.5 (the default of
+`decision`), then to the lower one. A `best_threshold` of 1.0 means "predict
+nothing positive" was best. If the best cutoff predicts nothing positive, `kappa`
+is 0 and `precision` is NULL, so with imbalanced labels do not rank variants
+that way. If you saved `decision()` results, pass the BOOLEAN instead of the
 probability; then there is no threshold or calibration.
 
 `calibration` is a list of ten bins over [0, 1] showing whether a stated
@@ -507,12 +515,12 @@ unrounded score, and `weighted_kappa` penalizes larger misses more.
 model that always says "no" agrees with people on 90% of rows when 90% are "no".
 Cohen's kappa corrects for the agreement that chance alone would give. 0 means no
 better than chance, 1 means perfect agreement, and below 0 means worse than
-chance. As a rough guide only, Landis and Koch (1977) call 0.01 to 0.20 slight,
+chance. As a rough guide only, Landis and Koch (1977) call 0.00 to 0.20 slight,
 0.21 to 0.40 fair, 0.41 to 0.60 moderate, 0.61 to 0.80 substantial, and above
-0.80 almost perfect. The bands are conventions, not tests; judge by what an error
+0.80 almost perfect; below 0 is worse than chance. The bands are conventions, not tests; judge by what an error
 costs you. `weighted_kappa` is the same idea for ordered levels, with partial
-credit for near misses. Kappa is NULL when it is undefined, for example when only
-one class appears. Precision is likewise NULL when nothing was predicted positive.
+credit for near misses. Kappa is NULL when it is undefined, for example when
+the human labels use only one class. Precision is likewise NULL when nothing was predicted positive.
 
 **Rules to know.**
 
@@ -534,8 +542,8 @@ SELECT decision_eval_choice(lower(trim(human_sector)), r.choice, ['energy', 'tra
 FROM patents_preds;
 ```
 
-**Comparing batch sizes.** The README advises checking a larger
-`decisions_batch_size` against batch size 1. To do it, answer each item twice,
+**Comparing batch sizes.** The [Execution and limits](#execution-and-limits)
+section advises checking a larger `decisions_batch_size` against batch size 1. To do it, answer each item twice,
 store both as variants, and compare. This makes two full runs, and you pay for
 both:
 
@@ -548,10 +556,8 @@ INSERT INTO firm_preds
   SELECT 'batch 20', human_green, decision_prob(description, 'Is this firm green?') FROM firms;
 
 SELECT variant, e.n, e.kappa, e.agreement
-FROM (SELECT variant, decision_eval_binary(human_green, prob) AS e FROM firm_preds GROUP BY variant);
+FROM (SELECT variant, decision_eval_binary(human_green, prob, 0.5) AS e FROM firm_preds GROUP BY variant);
 ```
-
-> **Version note:** the evaluation functions need extension 0.2.3 or later.
 
 ## Tests
 
@@ -559,6 +565,7 @@ FROM (SELECT variant, decision_eval_binary(human_green, prob) AS e FROM firm_pre
 DUCKDB_CLI=/opt/homebrew/bin/duckdb python3 test/integration.py
 c++ -std=c++17 -Isrc/include -Ithird_party test/providers_test.cpp -o providers_test
 ./providers_test providers/*.json
+c++ -std=c++17 -Wall -Isrc/include test/evaluate_test.cpp -o evaluate_test && ./evaluate_test
 ```
 
 Tests use a loopback mock service, replace the API key with a dummy credential,

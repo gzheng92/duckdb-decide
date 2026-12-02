@@ -218,6 +218,17 @@ try:
     assert run("SELECT decision_eval_binary(l,p) IS NULL AS z FROM (VALUES (NULL::BOOLEAN, 0.5)) t(l,p)")[0]['z'] is True
     e = run("SELECT (decision_eval_binary(l,d)).kappa AS k FROM (VALUES (true,true),(false,false),(true,false),(false,false)) t(l,d)")[0]
     assert e['k'] == 0.5
+    # Window use matches GROUP BY
+    rows = run(f"SELECT DISTINCT v, (decision_eval_binary(l,p) OVER (PARTITION BY v)).agreement AS a FROM (SELECT *, 'x' AS v FROM ({b1}) UNION ALL SELECT true, 0.9, 'y') ORDER BY v")
+    assert rows == [{'v': 'x', 'a': 0.75}, {'v': 'y', 'a': 1.0}], rows
+    # A NULL-confidence row is skipped by the 4-argument choice form
+    e = run("SELECT (decision_eval_choice(h,m,['a','b'],c)).n::BIGINT AS n FROM (VALUES ('a','a',0.9),('b','b',0.8),('b','a',NULL::DOUBLE)) t(h,m,c)")[0]
+    assert e['n'] == 2, e
+    # max_p = 1.0: best_threshold stays within [0, 1]; single-class human labels give NULL kappa
+    e = run("SELECT (decision_eval_binary(l,p)).best_threshold AS t FROM (VALUES (false,1.0),(false,0.9),(true,0.2)) t(l,p)")[0]
+    assert e['t'] <= 1 and e['t'] == 0.2, e
+    e = run("SELECT (decision_eval_binary(l,p,0.5)).kappa IS NULL AS z FROM (VALUES (true,0.2),(true,0.9),(true,0.6)) t(l,p)")[0]
+    assert e['z'] is True, e
     # Review Focus 4: order and parallel combine must not matter
     a = run("SELECT decision_eval_binary(i % 3 = 0, (i % 97) / 96.0)::VARCHAR AS e FROM range(5000) t(i)")[0]
     b = run("SET threads=1; SELECT decision_eval_binary(i % 3 = 0, (i % 97) / 96.0)::VARCHAR AS e FROM (SELECT * FROM range(5000) t(i) ORDER BY hash(i))")[0]

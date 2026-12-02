@@ -41,7 +41,8 @@ inline void FillMeasures(BinaryResult &r, size_t tp, size_t fp, size_t fn, size_
     const double pl = static_cast<double>(tp + fn) / n;
     const double pe = pp * pl + (1 - pp) * (1 - pl);
     r.agreement = po;
-    if (pe != 1.0) {
+    // Kappa is undefined when the human labels use only one class.
+    if (pe != 1.0 && tp + fn > 0 && fp + tn > 0) {
         r.kappa = (po - pe) / (1 - pe);
     }
     if (tp + fp > 0) {
@@ -115,7 +116,10 @@ inline BinaryResult EvaluateBinary(const std::vector<bool> &labels, const std::v
             ++i;
         }
     }
-    consider(std::nextafter(probs[order[r.n - 1]], std::numeric_limits<double>::infinity()));
+    // "Predict nothing positive" candidate, reported as 1.0; unavailable when max_p == 1.0.
+    if (probs[order[r.n - 1]] < 1.0) {
+        consider(1.0);
+    }
     r.best_threshold = best_t;
 
     const double t = threshold ? *threshold : best_t;
@@ -276,7 +280,11 @@ inline ChoiceResult EvaluateChoice(const std::vector<std::string> &labels, const
         pe += (static_cast<double>(ls.support) / dn) * (static_cast<double>(ls.predicted) / dn);
     }
     r.agreement = po;
-    if (pe != 1.0) {
+    size_t used = 0;
+    for (const auto &ls : r.per_label) {
+        used += ls.support > 0 ? 1 : 0;
+    }
+    if (pe != 1.0 && used > 1) {
         r.kappa = (po - pe) / (1 - pe);
     }
     for (size_t a = 0; a < K; ++a) {
@@ -323,7 +331,7 @@ inline ScoreResult EvaluateScore(const std::vector<std::string> &levels, const s
         if (!(scores[i] >= 0.0 && scores[i] <= top)) {
             throw std::invalid_argument("Score must be between 0 and " + std::to_string(K - 1));
         }
-        m[i] = static_cast<size_t>(std::floor(scores[i] + 0.5));
+        m[i] = static_cast<size_t>(std::round(scores[i]));
         if (m[i] > K - 1) {
             m[i] = K - 1;
         }
@@ -365,7 +373,11 @@ inline ScoreResult EvaluateScore(const std::vector<std::string> &levels, const s
             }
         }
     }
-    if (expected != 0) {
+    size_t used = 0;
+    for (size_t c : hc) {
+        used += c > 0 ? 1 : 0;
+    }
+    if (expected != 0 && used > 1) {
         r.weighted_kappa = 1 - observed / expected;
     }
     return r;

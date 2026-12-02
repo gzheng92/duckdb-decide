@@ -132,8 +132,41 @@ int main() {
     {
         auto r = EvaluateBinary({0, 0}, {0.7, 0.8});
         ExpectNear(r.agreement, 1.0, "above-all agreement");
-        Expect(r.best_threshold.has_value() && *r.best_threshold == std::nextafter(0.8, INFINITY),
-               "above-all best_threshold is nextafter(0.8)");
+        Expect(r.best_threshold.has_value() && *r.best_threshold == 1.0, "above-all best_threshold is 1.0");
+    }
+    {
+        // Candidates 0.2 (agreement 1/3), 0.9 (0), 1.0 (1/3); max_p == 1.0 so no predict-nothing candidate.
+        // 0.2 and 1.0 tie on agreement; 0.2 is closer to 0.5.
+        auto r = EvaluateBinary({0, 0, 1}, {1.0, 0.9, 0.2});
+        ExpectNear(r.best_threshold, 0.2, "max_p=1 best_threshold");
+        ExpectNear(r.agreement, 1.0 / 3, "max_p=1 agreement");
+        Expect(*r.best_threshold <= 1.0, "max_p=1 best_threshold <= 1");
+    }
+    {
+        auto r = EvaluateBinary({1, 1, 1}, {0.2, 0.6, 0.9}, 0.5);
+        ExpectNull(r.kappa, "all-positive human kappa (probs)");
+        ExpectNear(r.agreement, 2.0 / 3, "all-positive human agreement");
+    }
+    {
+        auto r = EvaluateBinary({0, 0, 0}, {0.2, 0.6, 0.9}, 0.5);
+        ExpectNull(r.kappa, "all-negative human kappa (probs)");
+    }
+    {
+        auto r = EvaluateBinaryDecisions({1, 1, 1}, {1, 0, 1});
+        ExpectNull(r.kappa, "all-positive human kappa (decisions)");
+        auto r2 = EvaluateBinaryDecisions({0, 0, 0}, {1, 0, 1});
+        ExpectNull(r2.kappa, "all-negative human kappa (decisions)");
+    }
+    {
+        auto r = EvaluateScore({"low", "mid", "high"}, {"mid", "mid", "mid"}, {1.0, 0.0, 2.0});
+        ExpectNull(r.weighted_kappa, "S single-level human weighted_kappa");
+        ExpectNear(r.exact_agreement, 1.0 / 3, "S single-level exact");
+    }
+    {
+        auto r = EvaluateScore({"low", "high"}, {"low", "high", "high"}, {0.49999999999999994, 0.5, 1.0});
+        Expect(r.confusion.size() == 2 && r.confusion[0].model == "low" && r.confusion[1].model == "high",
+               "0.49999999999999994 rounds to level 0");
+        ExpectNear(r.exact_agreement, 1.0, "round-down exact");
     }
     {
         auto r = EvaluateBinaryDecisions({1, 0, 1, 0}, {1, 0, 0, 0});
@@ -209,6 +242,11 @@ int main() {
     {
         auto r = EvaluateChoice({"a", "b"}, {"a", "a"}, {"a", "a"});
         ExpectNull(r.kappa, "C single-class human kappa");
+    }
+    {
+        auto r = EvaluateChoice({"a", "b"}, {"a", "a", "a"}, {"a", "b", "a"});
+        ExpectNull(r.kappa, "C single-class human kappa (mixed model outputs)");
+        ExpectNear(r.agreement, 2.0 / 3, "C single-class human agreement");
     }
     Throws([] { EvaluateChoice({"energy"}, {"Energy "}, {"energy"}); }, "Label 'Energy ' is not one of the labels");
     Throws([] { EvaluateChoice({"a"}, {"a"}, {"x"}); }, "Prediction 'x' is not one of the labels");

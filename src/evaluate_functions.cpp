@@ -8,6 +8,7 @@
 #include <cmath>
 #include <numeric>
 #include <set>
+#include <tuple>
 
 // SQL aggregates over the math in evaluate.hpp. Each state keeps the non-NULL rows; finalize sorts them (so that
 // results do not depend on row order or on how parallel states were combined) and calls the header.
@@ -342,7 +343,7 @@ static Value Compute(const ChoiceRows &rows, bool confidence, const EvalBindData
 static Value Compute(const ScoreRows &rows, bool, const EvalBindData &data) {
     RequireFinite(rows.scores, "Score must be between 0 and " + std::to_string(data.names.size() - 1));
     auto order = Order(rows.human.size(), [&](size_t a, size_t b) {
-        return std::make_pair(rows.human[a], rows.scores[a]) < std::make_pair(rows.human[b], rows.scores[b]);
+        return std::tie(rows.human[a], rows.scores[a]) < std::tie(rows.human[b], rows.scores[b]);
     });
     return ToValue(EvaluateScore(data.names, Permute(rows.human, order), Permute(rows.scores, order)));
 }
