@@ -485,8 +485,10 @@ FROM (SELECT unnest(decision_eval_choice(human_team, r.choice,
 ```
 
 `routing` has one row per cutoff 0.0, 0.1, ..., 0.9. `coverage` is the share of
-rows at or above the cutoff, and `agreement` is measured on those rows. Use it to
-choose the cutoffs in the routing example above.
+rows at or above the cutoff, and `agreement` is measured on those rows. Read down
+the table and pick the lowest `min_confidence` whose agreement you accept, then
+use that value as the `'auto'` cutoff (the `r.confidence >= 0.8` test) in the
+routing example above.
 
 For ordered levels, pass the same list you gave `decision_score` and the saved
 score. The model's level is the score rounded to the nearest index, with halves
