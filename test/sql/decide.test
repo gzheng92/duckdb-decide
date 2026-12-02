@@ -120,3 +120,23 @@ query I
 SELECT typeof(decision_choice_detail('x', 'Q', NULL));
 ----
 STRUCT(choice VARCHAR, confidence DOUBLE, probabilities MAP(VARCHAR, DOUBLE), model VARCHAR)
+
+query I
+SELECT typeof(decision_eval_binary(true, 0.5));
+----
+STRUCT(n UBIGINT, positives UBIGINT, best_threshold DOUBLE, threshold DOUBLE, agreement DOUBLE, kappa DOUBLE, "precision" DOUBLE, recall DOUBLE, calibration STRUCT(bin_low DOUBLE, bin_high DOUBLE, n UBIGINT, mean_prediction DOUBLE, positive_rate DOUBLE)[])
+
+query I
+SELECT typeof(decision_eval_choice('a', 'a', ['a']));
+----
+STRUCT(n UBIGINT, agreement DOUBLE, kappa DOUBLE, per_label STRUCT("label" VARCHAR, support UBIGINT, predicted UBIGINT, "precision" DOUBLE, recall DOUBLE)[], confusion STRUCT(human VARCHAR, model VARCHAR, n UBIGINT)[], routing STRUCT(min_confidence DOUBLE, coverage DOUBLE, agreement DOUBLE)[])
+
+query I
+SELECT typeof(decision_eval_score('a', 0.5, ['a', 'b']));
+----
+STRUCT(n UBIGINT, exact_agreement DOUBLE, within_one DOUBLE, mean_abs_error DOUBLE, weighted_kappa DOUBLE, confusion STRUCT(human VARCHAR, model VARCHAR, n UBIGINT)[])
+
+query I
+SELECT decision_eval_binary(l, p) IS NULL FROM (SELECT NULL::BOOLEAN l, 0.5 p);
+----
+true

@@ -208,6 +208,31 @@ def dry(sql, fail=None, prefix=setup, args='', **kw):
     return out if fail else {k: int(v) if isinstance(v, str) and v.isdigit() else v for k, v in out[0].items()}
 
 try:
+    b1 = "SELECT * FROM (VALUES (true,0.9),(true,0.8),(false,0.7),(true,0.6),(false,0.4),(true,0.3),(false,0.2),(false,0.1)) t(l,p)"
+    e = run(f"SELECT e.n::BIGINT AS n, e.positives::BIGINT AS positives, e.best_threshold, e.threshold, e.agreement, e.kappa, e.precision, e.recall, len(e.calibration) AS bins FROM (SELECT decision_eval_binary(l,p) AS e FROM ({b1}))")[0]
+    assert e == {'n': 8, 'positives': 4, 'best_threshold': 0.6, 'threshold': 0.6, 'agreement': 0.75, 'kappa': 0.5, 'precision': 0.75, 'recall': 0.75, 'bins': 8}, e
+    e = run(f"SELECT (decision_eval_binary(l,p,0.75)).recall AS r FROM ({b1})")[0]
+    assert e['r'] == 0.5
+    rows = run(f"SELECT v, (decision_eval_binary(l,p)).agreement AS a FROM (SELECT *, 'x' AS v FROM ({b1}) UNION ALL SELECT true, 0.9, 'y') GROUP BY v ORDER BY v")
+    assert rows == [{'v': 'x', 'a': 0.75}, {'v': 'y', 'a': 1.0}]
+    assert run("SELECT decision_eval_binary(l,p) IS NULL AS z FROM (VALUES (NULL::BOOLEAN, 0.5)) t(l,p)")[0]['z'] is True
+    e = run("SELECT (decision_eval_binary(l,d)).kappa AS k FROM (VALUES (true,true),(false,false),(true,false),(false,false)) t(l,d)")[0]
+    assert e['k'] == 0.5
+    # Review Focus 4: order and parallel combine must not matter
+    a = run("SELECT decision_eval_binary(i % 3 = 0, (i % 97) / 96.0)::VARCHAR AS e FROM range(5000) t(i)")[0]
+    b = run("SET threads=1; SELECT decision_eval_binary(i % 3 = 0, (i % 97) / 96.0)::VARCHAR AS e FROM (SELECT * FROM range(5000) t(i) ORDER BY hash(i))")[0]
+    assert a == b
+    c = run("SELECT (decision_eval_choice(h,m,['a','b','c'],c)).kappa AS k FROM (VALUES ('a','a',0.9),('a','b',0.2),('b','b',0.8),('b','b',0.5),('c','c',0.95),('c','a',0.1)) t(h,m,c)")[0]
+    assert abs(c['k'] - 0.5) < 1e-9
+    run("SELECT decision_eval_choice(h,m,['energy']) FROM (VALUES ('Energy ','energy')) t(h,m)", fail="Label 'Energy ' is not one of the labels")
+    run("SELECT decision_eval_choice(h,m,l) FROM (VALUES ('a','a',['a'])) t(h,m,l)", fail='labels must be a constant')
+    s = run("SELECT (decision_eval_score(h,s,['low','mid','high'])).weighted_kappa AS w FROM (VALUES ('low',0.2),('mid',1.5),('high',2.0),('high',0.9),('mid',0.5)) t(h,s)")[0]
+    assert abs(s['w'] - 0.6428571428571428) < 1e-9
+    run("SELECT decision_eval_score(h,s,['low','mid','high']) FROM (VALUES ('extreme',1.0)) t(h,s)", fail="Label 'extreme' is not one of the levels")
+    run("SELECT decision_eval_binary(l,p,NULL) FROM (VALUES (true,0.5)) t(l,p)", fail='threshold must not be NULL')
+    run("SELECT decision_eval_binary(l,p,1.5) FROM (VALUES (true,0.5)) t(l,p)", fail='Threshold must be between 0 and 1')
+    run("SELECT decision_eval_binary(l,p,'NaN'::DOUBLE) FROM (VALUES (true,0.5)) t(l,p)", fail='Threshold must be between 0 and 1')
+    run("SELECT decision_eval_binary(l,p,p) FROM (VALUES (true,0.5)) t(l,p)", fail='threshold must be a constant')
     assert run("SELECT decision('yes','Is it true?') AS v")[0]['v'] is True
     assert run("SELECT decision('yes','Is it true?',.9) AS v")[0]['v'] is False
     assert run("SELECT decision_prob('yes','Is it true?') AS v")[0]['v'] == .8

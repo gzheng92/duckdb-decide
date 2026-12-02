@@ -410,6 +410,7 @@ static void LoadInternal(ExtensionLoader &loader) {
     add("decision_answers", {LogicalType::ANY, LogicalType::VARCHAR}, LogicalType::VARCHAR, Execute<Mode::Answers>);
     loader.RegisterFunction(TableFunction("decision_providers", {}, ProvidersScan, ProvidersBind, ProvidersInit));
     RegisterDryRun(loader);
+    RegisterEvaluateFunctions(loader);
 }
 void DecideExtension::Load(ExtensionLoader &loader) { LoadInternal(loader); }
 std::string DecideExtension::Name() { return "decide"; }
