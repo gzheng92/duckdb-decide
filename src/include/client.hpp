@@ -207,6 +207,35 @@ inline bool QuotaExhausted(const std::string &body) {
         if (error.contains(field) && error[field] == "insufficient_quota") return true;
     return false;
 }
+// How a failed decision is classified. Fatal ends the query in any mode; the rest are per-row
+// failures that the continue mode records instead of throwing. Fatal is never shown to users.
+enum class ErrorKind { Fatal, Invalid, TooLarge, Refusal, BadAnswer, Rejected, Network, NotSent };
+inline const char *KindName(ErrorKind k) {
+    switch (k) {
+    case ErrorKind::Fatal: return "fatal";
+    case ErrorKind::Invalid: return "invalid";
+    case ErrorKind::TooLarge: return "too_large";
+    case ErrorKind::Refusal: return "refusal";
+    case ErrorKind::BadAnswer: return "bad_answer";
+    case ErrorKind::Rejected: return "rejected";
+    case ErrorKind::Network: return "network";
+    case ErrorKind::NotSent: return "not_sent";
+    }
+    return "fatal";
+}
+struct DecisionError : std::runtime_error {
+    ErrorKind kind;
+    std::string request_id;
+    DecisionError(ErrorKind kind, const std::string &message, std::string request_id = "")
+        : std::runtime_error(message), kind(kind), request_id(std::move(request_id)) {}
+};
+// Classifies a non-2xx status: credentials and exhausted quota fail the query, transient
+// statuses are network failures, and any other 4xx means the provider rejected the request.
+inline ErrorKind StatusKind(long status, const std::string &body) {
+    if (status == 401 || status == 403 || (status == 429 && QuotaExhausted(body))) return ErrorKind::Fatal;
+    if (status == 408 || status == 429 || (status >= 500 && status <= 599)) return ErrorKind::Network;
+    return ErrorKind::Rejected;
+}
 // A short, single-line explanation from an error body: TypeSafe's "detail", OpenAI's
 // error.message, or Cloudflare's errors[0].message. Empty when the body has none.
 inline std::string ErrorDetail(const std::string &body, const std::string &key) {
@@ -254,7 +283,7 @@ inline Json Evaluate(const Config &c, const std::string &input, const Json &ques
     InitHttp();
     if (cancelled && cancelled()) throw CancelledError();
     auto payload = c.provider->wire->Encode(c.Model(), input, questions).dump();
-    if (payload.size() > c.MaxBytes()) throw std::runtime_error("Request exceeds " + c.LimitText());
+    if (payload.size() > c.MaxBytes()) throw DecisionError(ErrorKind::TooLarge, "Request exceeds " + c.LimitText());
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
     if (!curl) throw std::runtime_error("HTTP initialization failed");
     auto *raw = curl_slist_append(nullptr, "Content-Type: application/json");
@@ -283,15 +312,15 @@ inline Json Evaluate(const Config &c, const std::string &input, const Json &ques
         curl_easy_setopt(curl.get(), CURLOPT_HEADERDATA, &received);
         auto code = curl_easy_perform(curl.get());
         if (code == CURLE_ABORTED_BY_CALLBACK) throw CancelledError();
-        if (code != CURLE_OK) throw std::runtime_error(c.Name() + " transport failed; request not retried");
+        if (code != CURLE_OK) throw DecisionError(ErrorKind::Network, c.Name() + " transport failed; request not retried");
         long status; curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
         // 429 (rate limited), 503 (OpenAI: overloaded) and 529 (System One: overloaded) mean the
         // request was not processed, so a retry cannot double-bill. Wait at least as long as the
         // server asks, up to a cap. A 429 for an exhausted quota will not clear, so it fails at once.
         bool busy = (status == 429 && !QuotaExhausted(buffer)) || status == 503 || status == 529;
         if (busy && received.retry_after_ms > MAX_RETRY_WAIT_MS)
-            throw std::runtime_error(c.Name() + " HTTP " + std::to_string(status) + "; server asked to retry after " +
-                                     std::to_string((received.retry_after_ms + 999) / 1000) + " s, so the request was not retried");
+            throw DecisionError(ErrorKind::Network, c.Name() + " HTTP " + std::to_string(status) + "; server asked to retry after " +
+                                std::to_string((received.retry_after_ms + 999) / 1000) + " s, so the request was not retried", received.request_id);
         if (busy && attempt < 2) {
             long wait = std::max<long>(500L * (1 << attempt), received.retry_after_ms);
             // Sleep in short steps so an interrupt or a failed sibling request ends the wait.
@@ -306,12 +335,17 @@ inline Json Evaluate(const Config &c, const std::string &input, const Json &ques
             auto detail = ErrorDetail(buffer, c.key);
             if (!detail.empty()) message += ": " + detail;
             if (!received.request_id.empty()) message += " (request id " + received.request_id + ")";
-            throw std::runtime_error(message);
+            throw DecisionError(StatusKind(status, buffer), message, received.request_id);
         }
         auto response = Json::parse(buffer, nullptr, false);
-        if (response.is_discarded()) throw std::runtime_error("Invalid " + c.Name() + " JSON");
-        auto decoded = c.provider->wire->Decode(response, questions);
-        auto answers = Answers(decoded, questions);
+        if (response.is_discarded()) throw DecisionError(ErrorKind::BadAnswer, "Invalid " + c.Name() + " JSON", received.request_id);
+        Json decoded, answers;
+        try {
+            decoded = c.provider->wire->Decode(response, questions);
+            answers = Answers(decoded, questions);
+        } catch (const std::runtime_error &e) {
+            throw DecisionError(ErrorKind::BadAnswer, e.what(), received.request_id);
+        }
         if (served_model) {
             *served_model = c.Model();
             if (decoded.is_object() && decoded.contains("model") && decoded["model"].is_string() &&
@@ -320,6 +354,6 @@ inline Json Evaluate(const Config &c, const std::string &input, const Json &ques
         }
         return answers;
     }
-    throw std::runtime_error(c.Name() + " retries exhausted");
+    throw DecisionError(ErrorKind::Network, c.Name() + " retries exhausted");
 }
 }
