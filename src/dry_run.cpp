@@ -25,7 +25,7 @@ namespace duckdb {
 static const vector<std::pair<const char *, LogicalType>> &Columns() {
     static const vector<std::pair<const char *, LogicalType>> columns{
         {"exact", LogicalType::BOOLEAN}, {"provider", LogicalType::VARCHAR}, {"model", LogicalType::VARCHAR},
-        {"calls", LogicalType::UBIGINT}, {"rows_sent", LogicalType::UBIGINT}, {"duplicates_merged", LogicalType::UBIGINT},
+        {"calls", LogicalType::UBIGINT}, {"rows_sent", LogicalType::UBIGINT}, {"duplicates_merged", LogicalType::UBIGINT}, {"rows_failing", LogicalType::UBIGINT},
         {"requests", LogicalType::UBIGINT}, {"mb_sent", LogicalType::DOUBLE}, {"largest_request_mb", LogicalType::DOUBLE},
         {"est_input_tokens", LogicalType::UBIGINT},
         {"est_cost", LogicalType::DOUBLE}, {"rounds_best", LogicalType::UBIGINT}, {"rounds_worst", LogicalType::UBIGINT},
@@ -47,7 +47,7 @@ static vector<Value> Row(bool exact, const decide::Config &config, const DryRunT
     Value low = seconds.IsNull() ? Value(LogicalType::DOUBLE) : Value::DOUBLE(best * seconds.GetValue<double>() / 60);
     Value high = seconds.IsNull() ? Value(LogicalType::DOUBLE) : Value::DOUBLE(worst * seconds.GetValue<double>() / 60);
     return {Value::BOOLEAN(exact), Value(config.Spec().name), Value(config.Model()),
-            Value::UBIGINT(t.calls), Value::UBIGINT(t.rows_sent), Value::UBIGINT(t.calls - t.rows_sent),
+            Value::UBIGINT(t.calls), Value::UBIGINT(t.rows_sent), Value::UBIGINT(t.calls - t.rows_failing - t.rows_sent), Value::UBIGINT(t.rows_failing),
             Value::UBIGINT(t.requests), Value::DOUBLE(t.bytes / MIB), Value::DOUBLE(t.largest / MIB),
             Value::UBIGINT(tokens), cost, Value::UBIGINT(best), Value::UBIGINT(worst), low, high};
 }
@@ -251,7 +251,7 @@ static unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFu
     const auto &current = ClientData::Get(context).catalog_search_path->GetDefault();
     auto catalog = current.GetCatalog().empty() ? string() : SQLIdentifier::ToString(current.GetCatalog()) + ".";
     run("USE " + catalog + SQLIdentifier::ToString(current.GetSchema()));
-    for (auto name : {"decisions_provider", "decisions_model", "decisions_batch_size", "decisions_concurrency", "decisions_endpoint", "search_path"}) {
+    for (auto name : {"decisions_provider", "decisions_model", "decisions_batch_size", "decisions_concurrency", "decisions_endpoint", "decisions_on_error", "search_path"}) {
         Value value;
         if (context.TryGetCurrentSetting(name, value)) run(string("SET SESSION ") + name + " = " + value.ToSQLString());
     }

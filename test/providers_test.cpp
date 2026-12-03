@@ -1,6 +1,8 @@
 // Checks provider files with the extension's own parser, without building DuckDB.
 // Usage: providers_test providers/*.json
+#include "client.hpp"
 #include "providers.hpp"
+#include <cassert>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -27,6 +29,21 @@ static void Rejects(const Json &spec, const std::string &message) {
 }
 
 int main(int argc, char **argv) {
+    assert(decide::StatusKind(401, "") == decide::ErrorKind::Fatal);
+    assert(decide::StatusKind(403, "") == decide::ErrorKind::Fatal);
+    assert(decide::StatusKind(429, R"({"error":{"code":"insufficient_quota"}})") == decide::ErrorKind::Fatal);
+    assert(decide::StatusKind(429, "") == decide::ErrorKind::Network);
+    assert(decide::StatusKind(408, "") == decide::ErrorKind::Network);
+    assert(decide::StatusKind(503, "") == decide::ErrorKind::Network);
+    assert(decide::StatusKind(400, "") == decide::ErrorKind::Rejected);
+    assert(decide::StatusKind(404, "") == decide::ErrorKind::Rejected);
+    assert(decide::StatusKind(402, "") == decide::ErrorKind::Rejected);
+    assert(decide::StatusKind(422, "") == decide::ErrorKind::Rejected);
+    assert(std::string(decide::KindName(decide::ErrorKind::BadAnswer)) == "bad_answer");
+    assert(std::string(decide::KindName(decide::ErrorKind::NotSent)) == "not_sent");
+    decide::DecisionError kind_error(decide::ErrorKind::Rejected, "m", "req_1");
+    assert(std::string(kind_error.what()) == "m" && kind_error.request_id == "req_1");
+
     std::vector<std::string> files;
     for (int i = 1; i < argc; ++i) {
         std::ifstream in(argv[i]);

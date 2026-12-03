@@ -21,8 +21,9 @@ provider credentials before evaluating rows; see [Setting API keys](#setting-api
 TypeSafe Jev, provider files, `decision_providers()`, and per-provider secret
 scopes need extension 0.2.1 or later. `decision_choice_detail`,
 `decision_score_detail`, `decisions_concurrency`, and per-provider request limits
-need 0.2.2 or later. `decision_dry_run`, option descriptions as a `MAP`, and the
-`decision_eval_*` evaluation functions need 0.2.3 or later. Check your installed version with
+need 0.2.2 or later. `decision_dry_run`, option descriptions as a `MAP`, the
+`decision_eval_*` evaluation functions, `decisions_on_error`, and
+`decision_errors()` need 0.2.3 or later. Check your installed version with
 `SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'decide';`
 and run `UPDATE EXTENSIONS (decide);` to pick up the latest community build.
 
@@ -247,6 +248,7 @@ small C++ class registered in `WireFormats()` in `src/include/providers.hpp`.
 | `decision_choice_detail(input, question, labels \| MAP(label, description))` | STRUCT(choice, confidence, probabilities, model) |
 | `decision_score_detail(input, question, ordered_labels \| MAP(label, description))` | STRUCT(score, confidence, probabilities, model) |
 | `decision_answers(input, questions_json)` | VARCHAR containing the answers JSON array |
+| `decision_errors()` | Table of the rows that failed in the last statement run with `decisions_on_error = 'null'`; see [When some rows fail](#when-some-rows-fail) |
 | `decision_dry_run(query[, price_per_million_tokens := ..., seconds_per_request := ...])` | Table with one row: what `query` would send; see [Dry run](#dry-run) |
 | `decision_eval_binary(label, prob[, threshold])` | STRUCT(n, positives, best_threshold, threshold, agreement, kappa, precision, recall, calibration); `prob` may be a BOOLEAN |
 | `decision_eval_choice(label, choice, labels[, confidence])` | STRUCT(n, agreement, kappa, per_label, confusion, routing) |
@@ -337,7 +339,8 @@ SET decisions_concurrency = 1; -- one request at a time
 
 Results keep row order. The first failed request in a chunk (for example an HTTP
 error) stops new requests and aborts those in flight, and that first error is
-reported; requests already sent may still be billed. Refusals are answers, so they
+reported; requests already sent may still be billed. (To keep going past failed
+rows instead, see [When some rows fail](#when-some-rows-fail).) Refusals are answers, so they
 are reported once the chunk's requests finish. Ctrl-C
 and other query interrupts abort in-flight requests and retry waits within about
 a second. DuckDB can run several chunks at once on its own threads, so the
@@ -389,9 +392,10 @@ seconds are optional. The result is one row:
 | --- | --- |
 | `exact` | true when the counts are exact; false when they are a lower bound (see below) |
 | `provider`, `model` | the provider and model a real run would use |
-| `calls` | decide function calls, not counting rows skipped for a NULL argument |
+| `calls` | rows whose arguments are all non-NULL |
 | `rows_sent` | records sent after merging duplicates within each chunk |
-| `duplicates_merged` | `calls - rows_sent` |
+| `duplicates_merged` | `calls - rows_failing - rows_sent` |
+| `rows_failing` | rows that would fail before sending, with their duplicates; 0 unless `decisions_on_error = 'null'` |
 | `requests` | HTTP requests a real run would send |
 | `mb_sent` | total size of the request bodies, in MiB |
 | `largest_request_mb` | size of the largest request body, in MiB |
@@ -426,6 +430,91 @@ keeps `exact` true.
   or views, or uncommitted changes in an open transaction. Use a real table or a
   file instead.
 - It needs no API key and sends nothing.
+- It follows your `decisions_on_error` setting. With `'null'`, rows that would fail
+  before sending are counted in `rows_failing` and left out of `rows_sent`,
+  `requests`, and the byte counts. With `'fail'` such a row is an error, as in a
+  real run. A dry run never changes your `decision_errors()` log.
+
+> **Version note:** added in 0.2.3.
+
+### When some rows fail
+
+By default the first failed request ends the query, and answers already paid for
+are thrown away. To keep them, ask for NULL on failed rows:
+
+```sql
+SET decisions_on_error = 'null';   -- 'fail' (default) or 'null'
+CREATE TABLE labelled AS
+  SELECT *, decision(description, 'Is this firm environmentally minded?') AS green FROM firms;
+FROM decision_errors();                                      -- why each row failed
+SELECT kind, count(*) FROM decision_errors() GROUP BY kind;  -- data or network?
+```
+
+Every NULL this mode produces has a record in `decision_errors()`. Failed rows
+are NULL, and the query finishes with every answer that succeeded. The failed
+rows are not retried; rerun them yourself. The setting accepts only `'fail'` and
+`'null'`, in lower case; `SET` rejects any other value. `decision_errors()` has
+one row per failed distinct input in a chunk:
+
+| Column | Meaning |
+| --- | --- |
+| `function` | the function, such as `decision_prob` |
+| `question` | the instructions text; for `decision_answers`, the questions JSON |
+| `input` | the input as sent for that row |
+| `kind` | why it failed; see below |
+| `message` | the text the error would have had in `'fail'` mode, without the `Decisions: ` prefix |
+| `request_id` | the provider's request id when it gave one, else NULL |
+| `rows` | how many rows in the chunk shared this input and question |
+
+| `kind` | Means | Cause |
+| --- | --- | --- |
+| `invalid` | data | the row's own arguments, before any request: a NULL, empty, or duplicate label, a threshold outside 0 to 1, a provider limit on choices, levels, or questions, or an invalid `decision_answers` question list |
+| `too_large` | data | the row alone exceeds the request size limit |
+| `refusal` | data | the model refused that row (typed functions; `decision_answers` still returns refusals as JSON) |
+| `bad_answer` | provider | the response could not be used: an answer out of range, an unknown choice, a count, identity, or type mismatch, or malformed probabilities |
+| `rejected` | data or request | any other HTTP 4xx, such as 400, 413, or 422 |
+| `network` | network | 429 (not quota), 503, or 529 after the retries described above; or, without a retry, 408, any other 5xx, or a transport failure such as the 30-second timeout |
+| `not_sent` | network or request | never sent, because the cutoff below had tripped |
+
+A failed request affects every row in it (`bad_answer`, `rejected`, `network`):
+each row is NULL and gets its own record with the same message and request id. A
+failed request does not stop the other requests in its chunk.
+
+Some errors still stop the query, because every later request would fail too:
+setup and setting errors (an unknown provider, a bad model or endpoint, a missing
+key, `decisions_batch_size` or `decisions_concurrency` out of range, external
+access disabled), HTTP 401 and 403, a 429 for an exhausted quota, and interrupts
+such as Ctrl-C and `max_execution_time`.
+
+**Cutoff.** If 10 requests in a row fail (kinds `bad_answer`, `rejected`, or
+`network`), the extension sends no more requests for the rest of the statement.
+Rows that needed one get NULL and a `not_sent` record whose message is
+`Not sent: 10 requests in a row failed; last failure: ` followed by the last
+failure's message. Requests already in flight finish, and DuckDB runs chunks on
+several threads at once, so a few more than 10 can be sent even with
+`decisions_concurrency = 1`: at most about 10 + `decisions_concurrency` ×
+`threads` − 1. Any success resets the count; `invalid`, `too_large`, and
+`refusal` rows do not count. The count is shared across threads, so "in a row"
+means in the order requests finish. The number 10 is fixed. A provider outage, a wrong model (404), or a
+billing problem (402) ends in this cutoff instead of trying every row.
+
+The log belongs to your session. It holds the failures of the most recent
+statement that ran a decide function with `decisions_on_error = 'null'`, and the
+next such statement replaces it. Reading it does not clear it. It is empty in a
+new session and after a statement with no failures. A statement run in `'fail'`
+mode leaves it alone. If a `'null'`-mode statement later stops on an error that
+ends the query, the records it made before stopping stay in the log.
+`decision_errors()` cannot be read in the same statement that fills it; read it
+afterwards.
+
+When the input is a struct or row, `input` is DuckDB's text form of that value,
+the same text the request carries, so you cannot always join back on the raw
+column. Include an id in the input (for example a struct with `id` and
+`description`), and read it from the logged text. The log keeps one record per
+failed distinct input, with no size limit.
+
+DuckDB's `TRY(...)` is not recommended here. It re-sends a failed batch one row at
+a time, which costs more, and it returns NULL with no reason.
 
 > **Version note:** added in 0.2.3.
 
