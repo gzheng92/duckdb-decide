@@ -399,7 +399,8 @@ a filter, sort, join, grouping, or another decide function, later steps see NULL
 where a real run sees an answer, so `exact` is false and the counts are a lower
 bound. For example, `WHERE decision(a, ...) AND decision(b, ...)` counts no calls
 for the second function. A decide result used only in the output columns, even
-inside a cast or CASE, keeps `exact` true.
+inside a cast or CASE, keeps `exact` true. Two decide calls combined in CASE, COALESCE, AND, or OR
+also give `exact = false`, because one can decide whether the other runs.
 
 - The whole query runs, including reading all of its input, so a dry run is free
   but not instant.

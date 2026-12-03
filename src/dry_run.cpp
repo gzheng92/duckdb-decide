@@ -55,17 +55,26 @@ static bool IsDecide(const Expression &expr) {
     const auto &names = DecideFunctionNames();
     return std::find(names.begin(), names.end(), name) != names.end();
 }
-// Whether expr, or anything inside it, calls a decide function.
-static bool HasDecide(const Expression &expr) {
-    bool found = IsDecide(expr);
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { found = found || HasDecide(child); });
-    return found;
+// The number of decide calls in expr, including nested ones.
+static idx_t CountDecide(const Expression &expr) {
+    idx_t count = IsDecide(expr) ? 1 : 0;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { count += CountDecide(child); });
+    return count;
 }
-// Whether a decide function inside expr has another decide function in its arguments.
-static bool HasNestedDecide(const Expression &expr) {
+static bool HasDecide(const Expression &expr) { return CountDecide(expr) > 0; }
+// Expressions that may skip some of their children, so one decide result can decide whether another runs.
+static bool ShortCircuits(const Expression &expr) {
+    auto kind = expr.GetExpressionClass();
+    return kind == ExpressionClass::BOUND_CASE || kind == ExpressionClass::BOUND_CONJUNCTION ||
+           (kind == ExpressionClass::BOUND_OPERATOR && expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE);
+}
+// Whether a projection expression makes the counts inexact: a decide call inside another, or two
+// decide calls under CASE, COALESCE (IFNULL), AND or OR.
+static bool InexactInProjection(const Expression &expr) {
+    if (ShortCircuits(expr) && CountDecide(expr) >= 2) return true;
     bool found = false;
     ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-        found = found || (IsDecide(expr) ? HasDecide(child) : HasNestedDecide(child));
+        found = found || (IsDecide(expr) ? HasDecide(child) : InexactInProjection(child));
     });
     return found;
 }
@@ -76,14 +85,14 @@ static bool OperatorHasDecide(LogicalOperator &op) {
     return found;
 }
 // Counting mode turns every decide result into NULL, so the counts are exact only when no later
-// operator sees one. A decide function may appear only in the chain of projections at the root, and
-// not inside another decide function. Any other operator holding one, including an operator this
+// operator sees one. A decide function may appear only in the chain of projections at the root, not
+// inside another decide function, and not beside another under CASE, COALESCE, AND or OR. Any other operator holding one, including an operator this
 // walk does not know, makes the counts a lower bound.
 static bool ExactCounts(LogicalOperator &plan) {
     auto *op = &plan;
     for (; op->type == LogicalOperatorType::LOGICAL_PROJECTION && op->children.size() == 1; op = op->children[0].get()) {
         bool nested = false;
-        LogicalOperatorVisitor::EnumerateExpressions(*op, [&](unique_ptr<Expression> *expr) { nested = nested || HasNestedDecide(**expr); });
+        LogicalOperatorVisitor::EnumerateExpressions(*op, [&](unique_ptr<Expression> *expr) { nested = nested || InexactInProjection(**expr); });
         if (nested) return false;
     }
     return !OperatorHasDecide(*op);

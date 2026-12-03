@@ -380,6 +380,7 @@ static void LoadInternal(ExtensionLoader &loader) {
     auto add = [&](const char *name, vector<LogicalType> args, LogicalType output, scalar_function_t fun) {
         loader.RegisterFunction(make(name, std::move(args), std::move(output), fun));
     };
+    // A new decide function must also be listed in DecideFunctionNames() (dry_run.cpp).
     add("decision", {LogicalType::ANY, LogicalType::VARCHAR}, LogicalType::BOOLEAN, Execute<Mode::Predicate>);
     loader.AddFunctionOverload(make("decision", {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::DOUBLE}, LogicalType::BOOLEAN, Execute<Mode::Predicate>));
     add("decision_prob", {LogicalType::ANY, LogicalType::VARCHAR}, LogicalType::DOUBLE, Execute<Mode::Probability>);

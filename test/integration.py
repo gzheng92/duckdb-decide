@@ -547,6 +547,10 @@ CREATE SECRET only_jev (TYPE decisions, API_KEY 'jev-key', SCOPE 'decisions://je
     assert ex("SELECT x" + src + " ORDER BY decision_prob(x,'Q') LIMIT 1") is False
     assert ex("SELECT decision_choice(x,'Q',['a','b']) AS c, count(*)" + src + " GROUP BY ALL") is False
     assert ex("SELECT decision_prob(decision_choice(x,'Q',['a','b']),'Q2')" + src) is False
+    # Two decide calls under CASE, COALESCE, AND or OR: one can decide whether the other runs.
+    assert ex("SELECT CASE WHEN decision(x,'Q') THEN decision_prob(x,'Q2') END" + src) is False
+    assert ex("SELECT COALESCE(decision_prob(x,'Q1'), decision_prob(x,'Q2'))" + src) is False
+    assert ex("SELECT decision(x,'Q1') AND decision(x,'Q2')" + src) is False
     print('Passed SQL/HTTP integration checks, including batching, NULL mapping, chunk boundaries, payload splitting, and failures; no live API requests.')
 finally:
     server.shutdown()
