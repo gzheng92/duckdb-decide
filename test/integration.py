@@ -551,6 +551,12 @@ CREATE SECRET only_jev (TYPE decisions, API_KEY 'jev-key', SCOPE 'decisions://je
     assert ex("SELECT CASE WHEN decision(x,'Q') THEN decision_prob(x,'Q2') END" + src) is False
     assert ex("SELECT COALESCE(decision_prob(x,'Q1'), decision_prob(x,'Q2'))" + src) is False
     assert ex("SELECT decision(x,'Q1') AND decision(x,'Q2')" + src) is False
+    # A decide result passed up from a lower projection still counts as a decide call.
+    vals = " FROM (VALUES ('r1'),('r2')) t(x)"
+    assert ex("WITH d AS (SELECT decision_choice(x,'Q',['a','b']) c" + vals + ") SELECT decision_prob(c,'Q2') FROM d") is False
+    assert ex("SELECT decision_prob(c,'Q2') FROM (SELECT decision_choice(x,'Q',['a','b']) c" + vals + ") d") is False
+    assert ex("WITH d AS (SELECT x, decision(x,'Q') a" + vals + ") SELECT CASE WHEN a THEN decision_prob(x,'Q2') END FROM d") is False
+    assert ex("WITH d AS (SELECT decision_prob(x,'Q') v" + vals + ") SELECT v + 1 FROM d") is True
     print('Passed SQL/HTTP integration checks, including batching, NULL mapping, chunk boundaries, payload splitting, and failures; no live API requests.')
 finally:
     server.shutdown()

@@ -390,17 +390,19 @@ seconds are optional. The result is one row:
 | `rounds_best`, `rounds_worst` | rounds of requests if chunks run fully in parallel, or one after another |
 | `est_minutes_low`, `est_minutes_high` | the rounds times `seconds_per_request`, in minutes; NULL without seconds |
 
-`est_input_tokens` uses the rough rule of 4 bytes per token, and it and `est_cost`
-cover input only. Real time also depends on rate limits, retries, and how fast
-DuckDB reads the input.
+`est_input_tokens` uses the rough rule of 4 bytes per token, and it and
+`est_cost` cover input only. Real time also depends on rate limits, retries, and
+how fast DuckDB reads the input.
 
 During a dry run every decide function returns NULL. When a decide result feeds
-a filter, sort, join, grouping, or another decide function, later steps see NULL
-where a real run sees an answer, so `exact` is false and the counts are a lower
-bound. For example, `WHERE decision(a, ...) AND decision(b, ...)` counts no calls
-for the second function. A decide result used only in the output columns, even
-inside a cast or CASE, keeps `exact` true. Two decide calls combined in CASE, COALESCE, AND, or OR
-also give `exact = false`, because one can decide whether the other runs.
+a filter, sort, join, grouping, or another decide function, even through a CTE
+or subquery, later steps see NULL where a real run sees an answer, so `exact` is
+false and the counts are a lower bound. For example,
+`WHERE decision(a, ...) AND decision(b, ...)` counts no calls for the second
+function. Two decide results combined in CASE, COALESCE, AND, or OR also give
+`exact = false`, because one can decide whether the other runs. A decide result
+that only reaches the output columns, even inside a cast or a CASE with no other
+decide result, keeps `exact` true.
 
 - The whole query runs, including reading all of its input, so a dry run is free
   but not instant.

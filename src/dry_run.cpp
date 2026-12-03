@@ -6,7 +6,10 @@
 #include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
@@ -55,27 +58,9 @@ static bool IsDecide(const Expression &expr) {
     const auto &names = DecideFunctionNames();
     return std::find(names.begin(), names.end(), name) != names.end();
 }
-// The number of decide calls in expr, including nested ones.
-static idx_t CountDecide(const Expression &expr) {
-    idx_t count = IsDecide(expr) ? 1 : 0;
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { count += CountDecide(child); });
-    return count;
-}
-static bool HasDecide(const Expression &expr) { return CountDecide(expr) > 0; }
-// Expressions that may skip some of their children, so one decide result can decide whether another runs.
-static bool ShortCircuits(const Expression &expr) {
-    auto kind = expr.GetExpressionClass();
-    return kind == ExpressionClass::BOUND_CASE || kind == ExpressionClass::BOUND_CONJUNCTION ||
-           (kind == ExpressionClass::BOUND_OPERATOR && expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE);
-}
-// Whether a projection expression makes the counts inexact: a decide call inside another, or two
-// decide calls under CASE, COALESCE (IFNULL), AND or OR.
-static bool InexactInProjection(const Expression &expr) {
-    if (ShortCircuits(expr) && CountDecide(expr) >= 2) return true;
-    bool found = false;
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-        found = found || (IsDecide(expr) ? HasDecide(child) : InexactInProjection(child));
-    });
+static bool HasDecide(const Expression &expr) {
+    bool found = IsDecide(expr);
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { found = found || HasDecide(child); });
     return found;
 }
 static bool OperatorHasDecide(LogicalOperator &op) {
@@ -84,18 +69,69 @@ static bool OperatorHasDecide(LogicalOperator &op) {
     for (auto &child : op.children) found = found || OperatorHasDecide(*child);
     return found;
 }
-// Counting mode turns every decide result into NULL, so the counts are exact only when no later
-// operator sees one. A decide function may appear only in the chain of projections at the root, not
-// inside another decide function, and not beside another under CASE, COALESCE, AND or OR. Any other operator holding one, including an operator this
-// walk does not know, makes the counts a lower bound.
-static bool ExactCounts(LogicalOperator &plan) {
-    auto *op = &plan;
-    for (; op->type == LogicalOperatorType::LOGICAL_PROJECTION && op->children.size() == 1; op = op->children[0].get()) {
-        bool nested = false;
-        LogicalOperatorVisitor::EnumerateExpressions(*op, [&](unique_ptr<Expression> *expr) { nested = nested || InexactInProjection(**expr); });
-        if (nested) return false;
+// Which output columns of a projection's child carry a decide result.
+struct Tainted {
+    const LogicalProjection *child = nullptr; // the projection below, or nullptr when the child holds no decide call
+    vector<bool> columns;
+    bool Has(const Expression &expr) const {
+        if (!child) return false;
+        idx_t index;
+        if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+            index = expr.Cast<BoundReferenceExpression>().Index();
+        } else if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+            const auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+            if (binding.table_index != child->table_index) return false;
+            index = binding.column_index.GetIndex();
+        } else {
+            return false;
+        }
+        return index >= columns.size() || columns[index]; // an index out of range errs toward inexact
     }
-    return !OperatorHasDecide(*op);
+};
+// Decide calls in expr, plus references to columns that carry a decide result.
+static idx_t Occurrences(const Expression &expr, const Tainted &tainted) {
+    idx_t count = IsDecide(expr) || tainted.Has(expr) ? 1 : 0;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { count += Occurrences(child, tainted); });
+    return count;
+}
+// Expressions that may skip some of their children, so one decide result can decide whether another runs.
+static bool ShortCircuits(const Expression &expr) {
+    auto kind = expr.GetExpressionClass();
+    return kind == ExpressionClass::BOUND_CASE || kind == ExpressionClass::BOUND_CONJUNCTION ||
+           (kind == ExpressionClass::BOUND_OPERATOR && expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE);
+}
+// Whether a projection expression makes the counts inexact: a decide result in a decide call's
+// arguments, or two decide results under CASE, COALESCE (IFNULL), AND or OR.
+static bool InexactInProjection(const Expression &expr, const Tainted &tainted) {
+    if (ShortCircuits(expr) && Occurrences(expr, tainted) >= 2) return true;
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        found = found || (IsDecide(expr) ? Occurrences(child, tainted) > 0 : InexactInProjection(child, tainted));
+    });
+    return found;
+}
+// Counting mode turns every decide result into NULL, so the counts are exact only when no later
+// operator sees one. Decide results may appear only in the chain of projections at the root, and
+// within it never in a decide call's arguments, nor two under CASE, COALESCE, AND or OR. A column
+// that carries a decide result up the chain counts as a decide result. Any other operator holding
+// a decide call, including an operator this walk does not know, makes the counts a lower bound.
+static bool ExactCounts(LogicalOperator &plan) {
+    vector<LogicalProjection *> chain;
+    auto *op = &plan;
+    for (; op->type == LogicalOperatorType::LOGICAL_PROJECTION && op->children.size() == 1; op = op->children[0].get())
+        chain.push_back(&op->Cast<LogicalProjection>());
+    if (OperatorHasDecide(*op)) return false;
+    Tainted tainted;
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        Tainted above;
+        above.child = *it;
+        for (auto &expr : (*it)->expressions) {
+            if (InexactInProjection(*expr, tainted)) return false;
+            above.columns.push_back(Occurrences(*expr, tainted) > 0);
+        }
+        tainted = std::move(above);
+    }
+    return true;
 }
 struct DryRunData : public TableFunctionData {
     string query;
