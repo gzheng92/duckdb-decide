@@ -7,15 +7,32 @@ bool AnswersBindData::Equals(const FunctionData &other) const {
     const auto &o = other.Cast<AnswersBindData>();
     return text == o.text && detail == o.detail;
 }
-void CheckAnswerNames(const Json &questions) {
+// Choice values and level labels become VARCHAR answers and MAP keys, so each must be a nonempty, unique string.
+static void CheckOptions(const string &name, const Json &options, const char *noun, const char *key) {
+    vector<string> seen;
+    for (const auto &o : options) {
+        if (!o.is_object() || !o.contains(key) || !o[key].is_string() || o[key].get<string>().empty())
+            throw std::runtime_error("Question '" + name + "': each " + noun + " needs a nonempty string \"" + key + "\"");
+        if (o.contains("description") && !o["description"].is_string() && !o["description"].is_null())
+            throw std::runtime_error("Question '" + name + "': a description must be a string");
+        auto value = o[key].get<string>();
+        for (const auto &earlier : seen)
+            if (earlier == value) throw std::runtime_error("Question '" + name + "': " + noun + " " + (string(key) == "value" ? "values" : "labels") + " must be unique: '" + value + "'");
+        seen.push_back(value);
+    }
+}
+void CheckAnswerList(const Json &questions) {
     vector<string> seen;
     for (const auto &q : questions) {
-        if (!q.contains("name") || !q["name"].is_string() || q["name"].get<string>().empty()) throw std::runtime_error("Every question needs a name");
+        if (!q.contains("name")) throw std::runtime_error("Every question needs a name");
+        if (!q["name"].is_string() || q["name"].get<string>().empty()) throw std::runtime_error("Every question needs a string name");
         auto name = q["name"].get<string>();
         if (StringUtil::CIEquals(name, "_refused") || StringUtil::CIEquals(name, "_model")) throw std::runtime_error("Question name '" + name + "' is reserved");
         for (const auto &earlier : seen)
             if (StringUtil::CIEquals(earlier, name)) throw std::runtime_error("Question names must be unique ignoring case: '" + earlier + "' and '" + name + "'");
         seen.push_back(name);
+        if (q["type"] == "choice") CheckOptions(name, q["choices"], "choice", "value");
+        if (q["type"] == "score") CheckOptions(name, q["levels"], "level", "label");
     }
 }
 static LogicalType PlainType(const Json &question) {
@@ -110,7 +127,7 @@ unique_ptr<FunctionData> BindAnswers(BindScalarFunctionInput &input) {
     try {
         questions = Json::parse(text);
         decide::CheckQuestions(questions);
-        CheckAnswerNames(questions);
+        CheckAnswerList(questions);
         // Only the provider and model: bind needs no key or endpoint. These check the provider active
         // at bind; Evaluate re-checks at send time if the provider changed before EXECUTE.
         auto config = Configuration(input.GetClientContext(), true);

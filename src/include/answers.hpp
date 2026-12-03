@@ -15,8 +15,9 @@ struct AnswersBindData : public FunctionData {
 };
 // Folds and checks the question list, and sets the call's STRUCT result type from it.
 unique_ptr<FunctionData> BindAnswers(BindScalarFunctionInput &input);
-// Throws unless every question has a name that is not reserved and is unique ignoring case.
-void CheckAnswerNames(const Json &questions);
+// Throws unless every question has a string name that is not reserved and is unique ignoring case,
+// and every choice value and level label is a nonempty string unique within its question.
+void CheckAnswerList(const Json &questions);
 // Shared with the single-question detail functions (decide_extension.cpp).
 vector<string> DetailKeys(bool choice, const Json &question, vector<Value> *labels = nullptr);
 std::pair<Value, Value> DetailExtras(bool choice, const Json &question, const Json &answer);

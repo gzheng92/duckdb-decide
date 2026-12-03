@@ -809,9 +809,32 @@ CREATE SECRET only_jev (TYPE decisions, API_KEY 'jev-key', SCOPE 'decisions://je
     before = len(requests)
     run("SELECT decision_answers('x','[{\"type\":\"bogus\",\"name\":\"a\",\"instructions\":\"Q\"}]')", prefix=null, fail='Unknown question type')
     assert len(requests) == before
-    # Quoted names (Review Focus 3)
+    # Choices and levels are checked at bind: nothing is sent, in 'null' mode too
+    def choice(choices, **extra):
+        return json.dumps([{'type':'choice','name':'route','instructions':'Q','choices':choices, **extra}])
+    def score(levels):
+        return json.dumps([{'type':'score','name':'urgency','instructions':'Q','levels':levels}])
+    need_value = 'Question \'route\': each choice needs a nonempty string "value"'
+    need_label = 'Question \'urgency\': each level needs a nonempty string "label"'
+    for bad, text in [(choice(['a', 'b']), need_value),
+                      (choice([{'value': 1}, {'value': 'b'}]), need_value),
+                      (choice([{'value': 'a'}, {'value': ''}]), need_value),
+                      (choice([{'value': 'a'}, {'value': 'a'}]), "Question 'route': choice values must be unique: 'a'"),
+                      (choice([{'value': 'a', 'description': 5}, {'value': 'b'}]), "Question 'route': a description must be a string"),
+                      (score([{}, {}]), need_label),
+                      (score([{'label': 'low'}, {'label': 'low'}]), "Question 'urgency': level labels must be unique: 'low'"),
+                      (score([{'label': 'low', 'description': ['x']}, {'label': 'high'}]), "Question 'urgency': a description must be a string")]:
+        for fn in ('decision_answers', 'decision_answers_detail'):
+            for prefix in (setup, null):
+                before = len(requests)
+                run(f"SELECT {fn}('x','{bad}')", prefix=prefix, fail=text)
+                assert len(requests) == before, (bad, fn)
+    ok = choice([{'value': 'support', 'description': None}, {'value': 'billing', 'description': 'Money'}])
+    assert run(f"SELECT decision_answers('x','{ok}').route AS v")[0]['v'] == 'support'
+    run("SELECT decision_answers('x','[{\"type\":\"predicate\",\"name\":7,\"instructions\":\"Q\"}]')", fail='Every question needs a string name')
+    # Quoted names (Review Focus 3), read from one call as the README advises
     odd = json.dumps([{'type':'predicate','name':'has space','instructions':'Q'}, {'type':'predicate','name':'select','instructions':'Q'}])
-    r = run(f"SELECT (decision_answers('x','{odd}')).\"has space\" AS a, (decision_answers('x','{odd}')).\"select\" AS b")[0]
+    r = run(f"SELECT r.\"has space\" AS a, r.\"select\" AS b FROM (SELECT decision_answers('x','{odd}') AS r)")[0]
     assert r == {'a': 0.8, 'b': 0.8}, r
     # Two calls with different lists in one SELECT keep their own types (Review Focus 2)
     r = run(f"SELECT decision_answers('x','{mixed}') AS a, decision_answers('x','{two}') AS b")[0]
@@ -829,6 +852,8 @@ CREATE SECRET only_jev (TYPE decisions, API_KEY 'jev-key', SCOPE 'decisions://je
     assert t.startswith('STRUCT(damaged STRUCT(probability DOUBLE, refused BOOLEAN), route STRUCT(choice VARCHAR, confidence DOUBLE, probabilities MAP(VARCHAR, DOUBLE), refused BOOLEAN)') and t.endswith('_model VARCHAR)'), t
     d = run(f"SELECT decision_answers_detail('refuse','{mixed}') AS v")[0]['v']
     assert d['route'] == {'choice': None, 'confidence': None, 'probabilities': None, 'refused': True}, d
+    assert d['damaged'] == {'probability': None, 'refused': True}, d
+    assert d['urgency'] == {'score': None, 'confidence': None, 'probabilities': None, 'refused': True}, d
     run(f"SELECT decision_answers_detail('x', q) FROM (VALUES ('{mixed}')) t(q)", fail='decision_answers_detail needs a constant question list')
     # An invalid distribution is a bad answer for the request
     e = errors(f"SELECT decision_answers_detail('bad-sum','{mixed}')")
