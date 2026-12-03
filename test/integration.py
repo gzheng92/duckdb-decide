@@ -536,6 +536,17 @@ CREATE SECRET only_jev (TYPE decisions, API_KEY 'jev-key', SCOPE 'decisions://je
     assert dry("SELECT 1", args=', seconds_per_request := 2.0')['est_minutes_high'] == 0
     for bad in ['price_per_million_tokens := -1', 'seconds_per_request := -0.5', "price_per_million_tokens := 'nan'::DOUBLE", "seconds_per_request := 'inf'::DOUBLE"]:
         dry("SELECT 1", args=', ' + bad, fail='must be a finite number of zero or more')
+    # exact: true only when every decide result feeds just the output columns.
+    ex = lambda sql, **kw: dry(sql, **kw)['exact']
+    src = " FROM (VALUES ('row 1'), ('row 2')) t(x)"
+    assert ex("SELECT 42") is True
+    assert ex("SELECT decision_prob(x,'Q') AS v" + src) is True
+    assert ex("SELECT CAST(decision_prob(x,'Q') AS VARCHAR) AS a, CASE WHEN decision(x,'Q') THEN 1 ELSE 0 END AS b" + src) is True
+    assert ex("SELECT x" + src + " WHERE decision(x,'Q')") is False
+    assert ex("SELECT x" + src + " WHERE decision(x,'Q1') AND decision(x,'Q2')") is False
+    assert ex("SELECT x" + src + " ORDER BY decision_prob(x,'Q') LIMIT 1") is False
+    assert ex("SELECT decision_choice(x,'Q',['a','b']) AS c, count(*)" + src + " GROUP BY ALL") is False
+    assert ex("SELECT decision_prob(decision_choice(x,'Q',['a','b']),'Q2')" + src) is False
     print('Passed SQL/HTTP integration checks, including batching, NULL mapping, chunk boundaries, payload splitting, and failures; no live API requests.')
 finally:
     server.shutdown()

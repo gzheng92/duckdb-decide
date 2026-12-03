@@ -37,5 +37,7 @@ private:
 // The provider resolved from the session's settings. In counting mode no key, secret or
 // external access is needed, because nothing is sent.
 decide::Config Configuration(ClientContext &context, bool counting = false);
+// The names of the scalar functions that send requests; the dry run looks for them in a query's plan.
+const vector<string> &DecideFunctionNames();
 void RegisterDryRun(ExtensionLoader &loader);
 }

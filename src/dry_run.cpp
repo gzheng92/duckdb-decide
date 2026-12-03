@@ -6,12 +6,17 @@
 #include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/logical_operator.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
+#include <algorithm>
 #include <cmath>
 namespace duckdb {
 // The result columns, in order; Row fills them in the same order.
 static const vector<std::pair<const char *, LogicalType>> &Columns() {
     static const vector<std::pair<const char *, LogicalType>> columns{
-        {"provider", LogicalType::VARCHAR}, {"model", LogicalType::VARCHAR},
+        {"exact", LogicalType::BOOLEAN}, {"provider", LogicalType::VARCHAR}, {"model", LogicalType::VARCHAR},
         {"calls", LogicalType::UBIGINT}, {"rows_sent", LogicalType::UBIGINT}, {"duplicates_merged", LogicalType::UBIGINT},
         {"requests", LogicalType::UBIGINT}, {"mb_sent", LogicalType::DOUBLE}, {"largest_request_mb", LogicalType::DOUBLE},
         {"est_input_tokens", LogicalType::UBIGINT},
@@ -21,7 +26,7 @@ static const vector<std::pair<const char *, LogicalType>> &Columns() {
 }
 static uint64_t CeilDiv(uint64_t a, uint64_t b) { return b == 0 ? 0 : (a + b - 1) / b; }
 // concurrency and threads come from the caller's session; price and seconds are NULL when not given.
-static vector<Value> Row(const decide::Config &config, const DryRunTotals &t, uint64_t concurrency, uint64_t threads, const Value &price, const Value &seconds) {
+static vector<Value> Row(bool exact, const decide::Config &config, const DryRunTotals &t, uint64_t concurrency, uint64_t threads, const Value &price, const Value &seconds) {
     constexpr double MIB = 1024.0 * 1024.0;
     uint64_t worst = 0, longest = 0;
     for (auto n : t.chunk_requests) {
@@ -33,10 +38,55 @@ static vector<Value> Row(const decide::Config &config, const DryRunTotals &t, ui
     Value cost = price.IsNull() ? Value(LogicalType::DOUBLE) : Value::DOUBLE(tokens / 1e6 * price.GetValue<double>());
     Value low = seconds.IsNull() ? Value(LogicalType::DOUBLE) : Value::DOUBLE(best * seconds.GetValue<double>() / 60);
     Value high = seconds.IsNull() ? Value(LogicalType::DOUBLE) : Value::DOUBLE(worst * seconds.GetValue<double>() / 60);
-    return {Value(config.Spec().name), Value(config.Model()),
+    return {Value::BOOLEAN(exact), Value(config.Spec().name), Value(config.Model()),
             Value::UBIGINT(t.calls), Value::UBIGINT(t.rows_sent), Value::UBIGINT(t.calls - t.rows_sent),
             Value::UBIGINT(t.requests), Value::DOUBLE(t.bytes / MIB), Value::DOUBLE(t.largest / MIB),
             Value::UBIGINT(tokens), cost, Value::UBIGINT(best), Value::UBIGINT(worst), low, high};
+}
+// The scalar functions that would send requests.
+const vector<string> &DecideFunctionNames() {
+    static const vector<string> names{"decision", "decision_prob", "decision_choice", "decision_score",
+                                      "decision_choice_detail", "decision_score_detail", "decision_answers"};
+    return names;
+}
+static bool IsDecide(const Expression &expr) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
+    const auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+    const auto &names = DecideFunctionNames();
+    return std::find(names.begin(), names.end(), name) != names.end();
+}
+// Whether expr, or anything inside it, calls a decide function.
+static bool HasDecide(const Expression &expr) {
+    bool found = IsDecide(expr);
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { found = found || HasDecide(child); });
+    return found;
+}
+// Whether a decide function inside expr has another decide function in its arguments.
+static bool HasNestedDecide(const Expression &expr) {
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        found = found || (IsDecide(expr) ? HasDecide(child) : HasNestedDecide(child));
+    });
+    return found;
+}
+static bool OperatorHasDecide(LogicalOperator &op) {
+    bool found = false;
+    LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { found = found || HasDecide(**expr); });
+    for (auto &child : op.children) found = found || OperatorHasDecide(*child);
+    return found;
+}
+// Counting mode turns every decide result into NULL, so the counts are exact only when no later
+// operator sees one. A decide function may appear only in the chain of projections at the root, and
+// not inside another decide function. Any other operator holding one, including an operator this
+// walk does not know, makes the counts a lower bound.
+static bool ExactCounts(LogicalOperator &plan) {
+    auto *op = &plan;
+    for (; op->type == LogicalOperatorType::LOGICAL_PROJECTION && op->children.size() == 1; op = op->children[0].get()) {
+        bool nested = false;
+        LogicalOperatorVisitor::EnumerateExpressions(*op, [&](unique_ptr<Expression> *expr) { nested = nested || HasNestedDecide(**expr); });
+        if (nested) return false;
+    }
+    return !OperatorHasDecide(*op);
 }
 struct DryRunData : public TableFunctionData {
     string query;
@@ -86,6 +136,8 @@ static unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFu
     const auto &current = ClientData::Get(context).catalog_search_path->GetDefault();
     auto catalog = current.GetCatalog().empty() ? string() : SQLIdentifier::ToString(current.GetCatalog()) + ".";
     run("USE " + catalog + SQLIdentifier::ToString(current.GetSchema()));
+    // Planning binds and optimizes the query but runs nothing.
+    bool exact = ExactCounts(*con.ExtractPlan(query));
     auto state = make_shared_ptr<DryRunState>();
     con.context->registered_state->Insert(DryRunState::KEY, state);
     // Drain the result without keeping it: its rows hold NULL in place of every decision.
@@ -99,7 +151,7 @@ static unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFu
         Value concurrency, threads;
         if (!context.TryGetCurrentSetting("decisions_concurrency", concurrency) || !context.TryGetCurrentSetting("threads", threads))
             throw InvalidInputException("Cannot read decisions_concurrency or threads");
-        result->row = Row(Configuration(context, true), state->Totals(), concurrency.GetValue<uint64_t>(), threads.GetValue<uint64_t>(), bound.price, bound.seconds);
+        result->row = Row(exact, Configuration(context, true), state->Totals(), concurrency.GetValue<uint64_t>(), threads.GetValue<uint64_t>(), bound.price, bound.seconds);
     } catch (const Exception &) { throw;
     } catch (const std::exception &e) { throw InvalidInputException("Decisions: %s", e.what()); }
     return std::move(result);
