@@ -43,6 +43,17 @@ struct Config {
         return url;
     }
 };
+// The model checks, which need no key or endpoint: a dry run makes them too.
+inline void ValidateModel(const Config &c) {
+    const auto &s = c.Spec();
+    auto model = c.Model();
+    if (!s.models.empty() && std::find(s.models.begin(), s.models.end(), model) == s.models.end()) {
+        std::string list;
+        for (const auto &m : s.models) list += (list.empty() ? "'" : ", '") + m + "'";
+        throw std::runtime_error("decisions_model for " + s.display_name + " must be one of " + list);
+    }
+    if (!SafeModelId(model, s.url.find("{model}") != std::string::npos)) throw std::runtime_error("Invalid decisions_model '" + model + "'");
+}
 inline void Validate(const Config &c) {
     const auto &s = c.Spec();
     // The endpoint is checked first: it decides where the key would be sent.
@@ -54,13 +65,7 @@ inline void Validate(const Config &c) {
     }
     if (c.key.empty()) throw std::runtime_error("Create a decisions secret or set " + s.key_env);
     if (c.key.find_first_of("\r\n") != std::string::npos) throw std::runtime_error("Invalid API key");
-    auto model = c.Model();
-    if (!s.models.empty() && std::find(s.models.begin(), s.models.end(), model) == s.models.end()) {
-        std::string list;
-        for (const auto &m : s.models) list += (list.empty() ? "'" : ", '") + m + "'";
-        throw std::runtime_error("decisions_model for " + s.display_name + " must be one of " + list);
-    }
-    if (!SafeModelId(model, s.url.find("{model}") != std::string::npos)) throw std::runtime_error("Invalid decisions_model '" + model + "'");
+    ValidateModel(c);
     for (const auto &param : s.params) {
         auto it = c.params.find(param.name);
         if (it == c.params.end() || it->second.empty())

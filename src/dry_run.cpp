@@ -1,0 +1,90 @@
+#include "dry_run.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/query_result_stream.hpp"
+#include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/parser/parser.hpp"
+#include <cmath>
+namespace duckdb {
+// The result columns, in order; Row fills them in the same order.
+static const vector<std::pair<const char *, LogicalType>> &Columns() {
+    static const vector<std::pair<const char *, LogicalType>> columns{
+        {"provider", LogicalType::VARCHAR}, {"model", LogicalType::VARCHAR},
+        {"calls", LogicalType::UBIGINT}, {"rows_sent", LogicalType::UBIGINT}, {"duplicates_merged", LogicalType::UBIGINT},
+        {"requests", LogicalType::UBIGINT}, {"mb_sent", LogicalType::DOUBLE}, {"largest_request_mb", LogicalType::DOUBLE},
+        {"est_input_tokens", LogicalType::UBIGINT}};
+    return columns;
+}
+static vector<Value> Row(const decide::Config &config, const DryRunTotals &t) {
+    constexpr double MIB = 1024.0 * 1024.0;
+    return {Value(config.Spec().name), Value(config.Model()),
+            Value::UBIGINT(t.calls), Value::UBIGINT(t.rows_sent), Value::UBIGINT(t.calls - t.rows_sent),
+            Value::UBIGINT(t.requests), Value::DOUBLE(t.bytes / MIB), Value::DOUBLE(t.largest / MIB),
+            Value::UBIGINT(std::llround(t.bytes / 4.0))};
+}
+struct DryRunData : public TableFunctionData {
+    string query;
+};
+struct DryRunResult : public GlobalTableFunctionState {
+    vector<Value> row;
+    bool done = false;
+};
+static unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &types, vector<Identifier> &names) {
+    // Only a single SELECT runs, so a dry run cannot write data. Nothing runs here.
+    if (input.inputs[0].IsNull()) throw InvalidInputException("decision_dry_run accepts a single SELECT statement");
+    auto data = make_uniq<DryRunData>();
+    data->query = input.inputs[0].ToString();
+    Parser parser(context);
+    parser.ParseQuery(data->query);
+    if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT)
+        throw InvalidInputException("decision_dry_run accepts a single SELECT statement");
+    for (const auto &column : Columns()) {
+        names.emplace_back(column.first);
+        types.push_back(column.second);
+    }
+    return std::move(data);
+}
+// Runs the query once on an internal connection whose decide functions count instead of sending.
+static unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
+    const auto &query = input.bind_data->Cast<DryRunData>().query;
+    Connection con(*context.db);
+    auto run = [&](const string &sql) {
+        auto result = con.Query(sql);
+        if (result->HasError()) result->ThrowError();
+    };
+    // Resolve the provider and tables the way the caller's session would.
+    for (auto name : {"decisions_provider", "decisions_model", "decisions_batch_size", "decisions_concurrency", "decisions_endpoint", "search_path"}) {
+        Value value;
+        if (context.TryGetCurrentSetting(name, value)) run(string("SET SESSION ") + name + " = " + value.ToSQLString());
+    }
+    // An empty catalog means the default database, which is the same for every connection.
+    const auto &current = ClientData::Get(context).catalog_search_path->GetDefault();
+    auto catalog = current.GetCatalog().empty() ? string() : SQLIdentifier::ToString(current.GetCatalog()) + ".";
+    run("USE " + catalog + SQLIdentifier::ToString(current.GetSchema()));
+    auto state = make_shared_ptr<DryRunState>();
+    con.context->registered_state->Insert(DryRunState::KEY, state);
+    // Drain the result without keeping it: its rows hold NULL in place of every decision.
+    auto submitted = con.Submit(query);
+    if (submitted->HasError()) submitted->ThrowError();
+    QueryResultStream<> stream(std::move(submitted));
+    while (stream.Fetch()) {}
+    if (stream.HasError()) stream.GetErrorObject().Throw();
+    auto result = make_uniq<DryRunResult>();
+    try {
+        result->row = Row(Configuration(context, true), state->Totals());
+    } catch (const Exception &) { throw;
+    } catch (const std::exception &e) { throw InvalidInputException("Decisions: %s", e.what()); }
+    return std::move(result);
+}
+static void Scan(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+    auto &result = input.global_state->Cast<DryRunResult>();
+    if (result.done) return;
+    for (idx_t i = 0; i < result.row.size(); ++i) output.data[i].Append(result.row[i]);
+    result.done = true;
+}
+void RegisterDryRun(ExtensionLoader &loader) {
+    loader.RegisterFunction(TableFunction("decision_dry_run", {LogicalType::VARCHAR}, Scan, Bind, Init));
+}
+}
