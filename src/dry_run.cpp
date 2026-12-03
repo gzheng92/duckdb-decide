@@ -14,18 +14,33 @@ static const vector<std::pair<const char *, LogicalType>> &Columns() {
         {"provider", LogicalType::VARCHAR}, {"model", LogicalType::VARCHAR},
         {"calls", LogicalType::UBIGINT}, {"rows_sent", LogicalType::UBIGINT}, {"duplicates_merged", LogicalType::UBIGINT},
         {"requests", LogicalType::UBIGINT}, {"mb_sent", LogicalType::DOUBLE}, {"largest_request_mb", LogicalType::DOUBLE},
-        {"est_input_tokens", LogicalType::UBIGINT}};
+        {"est_input_tokens", LogicalType::UBIGINT},
+        {"est_cost", LogicalType::DOUBLE}, {"rounds_best", LogicalType::UBIGINT}, {"rounds_worst", LogicalType::UBIGINT},
+        {"est_minutes_low", LogicalType::DOUBLE}, {"est_minutes_high", LogicalType::DOUBLE}};
     return columns;
 }
-static vector<Value> Row(const decide::Config &config, const DryRunTotals &t) {
+static uint64_t CeilDiv(uint64_t a, uint64_t b) { return b == 0 ? 0 : (a + b - 1) / b; }
+// concurrency and threads come from the caller's session; price and seconds are NULL when not given.
+static vector<Value> Row(const decide::Config &config, const DryRunTotals &t, uint64_t concurrency, uint64_t threads, const Value &price, const Value &seconds) {
     constexpr double MIB = 1024.0 * 1024.0;
+    uint64_t worst = 0, longest = 0;
+    for (auto n : t.chunk_requests) {
+        worst += CeilDiv(n, concurrency);
+        longest = MaxValue<uint64_t>(longest, CeilDiv(n, concurrency));
+    }
+    uint64_t best = MaxValue<uint64_t>(CeilDiv(t.requests, concurrency * threads), longest);
+    uint64_t tokens = std::llround(t.bytes / 4.0);
+    Value cost = price.IsNull() ? Value(LogicalType::DOUBLE) : Value::DOUBLE(tokens / 1e6 * price.GetValue<double>());
+    Value low = seconds.IsNull() ? Value(LogicalType::DOUBLE) : Value::DOUBLE(best * seconds.GetValue<double>() / 60);
+    Value high = seconds.IsNull() ? Value(LogicalType::DOUBLE) : Value::DOUBLE(worst * seconds.GetValue<double>() / 60);
     return {Value(config.Spec().name), Value(config.Model()),
             Value::UBIGINT(t.calls), Value::UBIGINT(t.rows_sent), Value::UBIGINT(t.calls - t.rows_sent),
             Value::UBIGINT(t.requests), Value::DOUBLE(t.bytes / MIB), Value::DOUBLE(t.largest / MIB),
-            Value::UBIGINT(std::llround(t.bytes / 4.0))};
+            Value::UBIGINT(tokens), cost, Value::UBIGINT(best), Value::UBIGINT(worst), low, high};
 }
 struct DryRunData : public TableFunctionData {
     string query;
+    Value price = Value(LogicalType::DOUBLE), seconds = Value(LogicalType::DOUBLE);
 };
 struct DryRunResult : public GlobalTableFunctionState {
     vector<Value> row;
@@ -40,6 +55,13 @@ static unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindIn
     parser.ParseQuery(data->query);
     if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT)
         throw InvalidInputException("decision_dry_run accepts a single SELECT statement");
+    for (auto name : {"price_per_million_tokens", "seconds_per_request"}) {
+        auto found = input.named_parameters.find(name);
+        if (found == input.named_parameters.end() || found->second.IsNull()) continue;
+        double v = found->second.GetValue<double>();
+        if (!std::isfinite(v) || v < 0) throw InvalidInputException("%s must be a finite number of zero or more", name);
+        (string(name) == "seconds_per_request" ? data->seconds : data->price) = Value::DOUBLE(v);
+    }
     for (const auto &column : Columns()) {
         names.emplace_back(column.first);
         types.push_back(column.second);
@@ -48,7 +70,8 @@ static unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindIn
 }
 // Runs the query once on an internal connection whose decide functions count instead of sending.
 static unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
-    const auto &query = input.bind_data->Cast<DryRunData>().query;
+    const auto &bound = input.bind_data->Cast<DryRunData>();
+    const auto &query = bound.query;
     Connection con(*context.db);
     auto run = [&](const string &sql) {
         auto result = con.Query(sql);
@@ -73,7 +96,10 @@ static unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFu
     if (stream.HasError()) stream.GetErrorObject().Throw();
     auto result = make_uniq<DryRunResult>();
     try {
-        result->row = Row(Configuration(context, true), state->Totals());
+        Value concurrency, threads;
+        if (!context.TryGetCurrentSetting("decisions_concurrency", concurrency) || !context.TryGetCurrentSetting("threads", threads))
+            throw InvalidInputException("Cannot read decisions_concurrency or threads");
+        result->row = Row(Configuration(context, true), state->Totals(), concurrency.GetValue<uint64_t>(), threads.GetValue<uint64_t>(), bound.price, bound.seconds);
     } catch (const Exception &) { throw;
     } catch (const std::exception &e) { throw InvalidInputException("Decisions: %s", e.what()); }
     return std::move(result);
@@ -85,6 +111,9 @@ static void Scan(ClientContext &, TableFunctionInput &input, DataChunk &output) 
     result.done = true;
 }
 void RegisterDryRun(ExtensionLoader &loader) {
-    loader.RegisterFunction(TableFunction("decision_dry_run", {LogicalType::VARCHAR}, Scan, Bind, Init));
+    TableFunction function("decision_dry_run", {LogicalType::VARCHAR}, Scan, Bind, Init);
+    function.GetSignature().AddKeywordOnly("price_per_million_tokens", LogicalType::DOUBLE, Value(LogicalType::DOUBLE));
+    function.GetSignature().AddKeywordOnly("seconds_per_request", LogicalType::DOUBLE, Value(LogicalType::DOUBLE));
+    loader.RegisterFunction(function);
 }
 }

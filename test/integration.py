@@ -521,6 +521,21 @@ CREATE SECRET only_jev (TYPE decisions, API_KEY 'jev-key', SCOPE 'decisions://je
     # Inside an open transaction only committed rows are seen, and nothing hangs.
     d = dry("SELECT decision_prob('row ' || i,'Q') FROM c", prefix=setup + "SET decisions_batch_size=1; CREATE TABLE c AS SELECT range AS i FROM range(4); BEGIN; INSERT INTO c SELECT range FROM range(4, 8);\n")
     assert d['calls'] == 4, d
+    # Cost and time estimates.
+    sql = "SELECT decision_prob('row ' || i,'Q') FROM range(2065) t(i)"
+    # 2,065 rows come as chunks of 2,048 and 17 rows: 103 + 1 requests at batch size 20.
+    d = dry(sql, prefix=setup + 'SET threads=1;\n')
+    assert d['est_cost'] is None and d['est_minutes_low'] is None and d['est_minutes_high'] is None
+    assert (d['rounds_best'], d['rounds_worst']) == (26, 27), d  # best = max(ceil(104/4), ceil(103/4)); worst = 26 + 1
+    d = dry(sql, args=', price_per_million_tokens := 2.0, seconds_per_request := 3.0', prefix=setup + 'SET threads=1;\n')
+    assert abs(d['est_cost'] - d['est_input_tokens'] / 1e6 * 2.0) < 1e-9
+    assert abs(d['est_minutes_low'] - d['rounds_best'] * 3.0 / 60) < 1e-9 and abs(d['est_minutes_high'] - d['rounds_worst'] * 3.0 / 60) < 1e-9
+    d = dry(sql, prefix=setup + 'SET threads=4; SET decisions_concurrency=8;\n')
+    # 2,065 rows -> chunks of 2048 and 17 -> 103 + 1 requests; worst = ceil(103/8) + ceil(1/8) = 13 + 1
+    assert d['rounds_worst'] == 14 and d['rounds_best'] == max(-(-104 // 32), 13) == 13, d
+    assert dry("SELECT 1", args=', seconds_per_request := 2.0')['est_minutes_high'] == 0
+    for bad in ['price_per_million_tokens := -1', 'seconds_per_request := -0.5', "price_per_million_tokens := 'nan'::DOUBLE", "seconds_per_request := 'inf'::DOUBLE"]:
+        dry("SELECT 1", args=', ' + bad, fail='must be a finite number of zero or more')
     print('Passed SQL/HTTP integration checks, including batching, NULL mapping, chunk boundaries, payload splitting, and failures; no live API requests.')
 finally:
     server.shutdown()
