@@ -469,6 +469,15 @@ is 0 and `precision` is NULL, so with imbalanced labels do not rank variants
 that way. If you saved `decision()` results, pass the BOOLEAN instead of the
 probability; then there is no threshold or calibration.
 
+`best_threshold` is stored exactly, so a midpoint can print with floating-point
+noise, such as `0.30000000000000004` for the range (0.2, 0.4]. Round it where
+you display it, and pass the exact value on to `decision()`:
+
+```sql
+SELECT variant, round(e.best_threshold, 3) AS best_threshold, e.agreement
+FROM (SELECT variant, decision_eval_binary(human_green, prob) AS e FROM firm_preds GROUP BY variant);
+```
+
 `calibration` is a list of ten bins over [0, 1] showing whether a stated
 probability means what it says. Compare `mean_prediction` with `positive_rate`
 in each bin; empty bins are left out:
