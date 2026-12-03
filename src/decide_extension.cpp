@@ -281,9 +281,12 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
         auto function = FunctionName(MODE);
         // Rows that failed their own checks, by (input, question, message); recorded once per key.
         std::map<std::tuple<string, string, string>, vector<idx_t>> invalid;
+        uint64_t failing = 0, invalid_rows = 0; // rows that failed before sending: in all, and by their own checks
         auto record_invalid = [&]() {
             for (const auto &entry : invalid) {
                 const auto &rows = entry.second;
+                failing += rows.size();
+                invalid_rows += rows.size();
                 vector<PendingRow> copies(rows.size() - 1);
                 PendingRow first{rows[0], std::get<0>(entry.first), Json(), 0, {}, std::get<1>(entry.first)};
                 for (idx_t i = 1; i < rows.size(); ++i) { copies[i - 1].row = rows[i]; first.copies.push_back(&copies[i - 1]); }
@@ -341,13 +344,15 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
             }
         }
         record_invalid();
-        if (pending.empty()) return;
+        // A dry run still counts a chunk whose rows all failed their own checks.
+        auto count_failures = [&]() { if (dry && failing) dry->Record(failing, failing, 0, {}); };
+        if (pending.empty()) return count_failures();
         auto config = Configuration(state.GetContext(), dry != nullptr);
         auto count = [&](uint64_t rows_sent, const vector<uint64_t> &bytes) {
             decide::ValidateEndpoint(config);
             decide::ValidateModel(config);
             Concurrency(state.GetContext());
-            dry->Record(pending.size(), rows_sent, bytes);
+            dry->Record(pending.size() + invalid_rows, failing, rows_sent, bytes);
             for (const auto &row : pending) result.SetValue(row.row, Value());
         };
         // Check provider limits for every row before any paid request is sent.
@@ -364,7 +369,7 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
             }
             pending = std::move(valid);
             record_invalid();
-            if (pending.empty()) return;
+            if (pending.empty()) return count_failures();
         }
         if (MODE == Mode::Answers) {
             // Preserve user-defined names and shared-input semantics for explicit questions.
@@ -414,8 +419,10 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
                 PlanBatch(config, vector<PendingRow *>(rows.begin() + start, rows.begin() + end), batches, keep ? &oversized : nullptr);
             }
         }
-        for (const auto *row : oversized)
+        for (const auto *row : oversized) {
+            failing += 1 + row->copies.size();
             Fail(*log, result, function, *row, decide::DecisionError(decide::ErrorKind::TooLarge, "Request exceeds " + config.LimitText()));
+        }
         if (dry) {
             uint64_t rows_sent = 0;
             vector<uint64_t> bytes;

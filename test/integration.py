@@ -746,6 +746,17 @@ CREATE SECRET only_jev (TYPE decisions, API_KEY 'jev-key', SCOPE 'decisions://je
     before = len(requests)
     run("SET decisions_batch_size=1; SELECT decision_prob('not-found' || repeat(' ', i),'Q') FROM range(40) t(i)", prefix=null)
     assert 10 <= len(requests) - before <= 13
+    # Dry run in 'null' mode counts rows that fail before sending; the caller's log is untouched.
+    d = dry("SELECT decision_choice('row ' || i,'Q', CASE WHEN i = 1 THEN ['a','a'] ELSE ['a','b'] END) FROM range(3) t(i)", prefix=null)
+    assert (d['calls'], d['rows_failing'], d['rows_sent'], d['duplicates_merged'], d['requests']) == (3, 1, 2, 0, 1), d
+    assert dry("SELECT decision_prob('x','Q')")['rows_failing'] == 0
+    dry("SELECT decision_choice('x','Q',['a','a'])", fail='unique')  # 'fail' mode still errors
+    d = dry("SELECT decision_choice('x','Q',['a','a']) FROM range(4)", prefix=null)
+    assert (d['calls'], d['rows_failing'], d['rows_sent'], d['duplicates_merged'], d['requests']) == (4, 4, 0, 0, 0), d
+    d = dry("SELECT decision_prob(x,'Q') FROM (VALUES ('a'), ('a'), (repeat('x',10000000))) t(x)", prefix=null)
+    assert (d['calls'], d['rows_failing'], d['rows_sent'], d['duplicates_merged']) == (3, 1, 1, 1), d
+    log = "SELECT count(*)::INTEGER AS n FROM decision_errors()"
+    assert run(f"SELECT decision_prob('refuse','Q'); FROM decision_dry_run('SELECT decision(''x'',''Q'',2)'); {log}", prefix=null)[0]['n'] == 1
     run("SELECT decision_prob('refuse','Q')", fail='refused')  # 'fail' stays the default
     print('Passed SQL/HTTP integration checks, including batching, NULL mapping, chunk boundaries, payload splitting, and failures; no live API requests.')
 finally:
