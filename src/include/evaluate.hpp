@@ -83,7 +83,10 @@ inline BinaryResult EvaluateBinary(const std::vector<bool> &labels, const std::v
         return r;
     }
 
-    // Best threshold: sweep distinct probabilities in ascending order.
+    // Best threshold. Every cutoff t between two adjacent distinct probabilities predicts the same
+    // rows (prob >= t), so the candidates are those intervals: [0, p1], (p1, p2], ..., and (pk, 1]
+    // when pk < 1. Each interval scores its agreement and offers its point closest to 0.5. When the
+    // interval lies above 0.5 its lower end is excluded, so no point is closest; the midpoint is used.
     std::vector<size_t> order(r.n);
     for (size_t i = 0; i < r.n; ++i) {
         order[i] = i;
@@ -93,7 +96,16 @@ inline BinaryResult EvaluateBinary(const std::vector<bool> &labels, const std::v
     size_t pos_below = 0, neg_below = 0; // rows with p < t
     double best_t = 0, best_agree = -1, best_dist = 0;
     bool have_best = false;
-    auto consider = [&](double t) {
+    // lo is excluded unless lo_included; hi is always included.
+    auto consider = [&](double lo, bool lo_included, double hi) {
+        double t;
+        if (hi < 0.5) {
+            t = hi;
+        } else if (lo < 0.5 || (lo_included && lo == 0.5)) {
+            t = 0.5;
+        } else {
+            t = (lo + hi) / 2;
+        }
         const size_t tp = r.positives - pos_below;
         const size_t tn = neg_below;
         const double agree = static_cast<double>(tp + tn) / static_cast<double>(r.n);
@@ -108,17 +120,21 @@ inline BinaryResult EvaluateBinary(const std::vector<bool> &labels, const std::v
         }
     };
     size_t i = 0;
+    double prev = 0;
+    bool first = true;
     while (i < r.n) {
         const double v = probs[order[i]];
-        consider(v);
+        consider(prev, first, v);
         while (i < r.n && probs[order[i]] == v) {
             (labels[order[i]] ? pos_below : neg_below)++;
             ++i;
         }
+        prev = v;
+        first = false;
     }
-    // "Predict nothing positive" candidate, reported as 1.0; unavailable when max_p == 1.0.
-    if (probs[order[r.n - 1]] < 1.0) {
-        consider(1.0);
+    // "Predict nothing positive": cutoffs above every probability; unavailable when max_p == 1.0.
+    if (prev < 1.0) {
+        consider(prev, false, 1.0);
     }
     r.best_threshold = best_t;
 

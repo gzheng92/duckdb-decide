@@ -69,17 +69,19 @@ skipped row. *(my call: a NULL threshold is a mistake, and skipping every row wo
 | `calibration` | `LIST(STRUCT(bin_low, bin_high, n, mean_prediction, positive_rate))`, 10 equal bins over [0, 1] with the last bin including 1.0, empty bins omitted. A row goes in bin k (0–9) for the largest k with `p >= k / 10.0`, compared as doubles, so 0.3 lands in [0.3, 0.4). *(my call: decimal edges, not `floor(p * 10)`, which misplaces values like 0.3)* |
 
 Rules for picking the best threshold:
-- The candidates are every distinct predicted probability, plus a cutoff above every probability, at
-  which nothing is predicted positive.
-- The helper picks the candidate with the highest agreement.
-- If several are tied, it picks the one with the smallest absolute distance to 0.5 (`decision`'s
-  default), and then the lower one. Candidates are distinct by exact double equality. *(my call)*
+- Every cutoff between two neighbouring distinct predicted probabilities predicts the same rows, so
+  the candidates are those ranges: [0, p1], (p1, p2], ..., and (pk, 1] when pk < 1. The last one
+  predicts nothing positive.
+- The helper picks the range with the highest agreement.
+- Within a range, `best_threshold` is the point closest to 0.5 (`decision`'s default). When the
+  range lies wholly above 0.5, its excluded lower end means no point is closest, and the midpoint is
+  used. *(maintainer's correction after review of PR #25: (0.1, no) and (0.9, yes) must give 0.5, not
+  the observed 0.9, and the open case uses the midpoint, e.g. 0.7 for (0.6, 0.8])*
+- If several ranges tie on agreement, the one whose point is closest to 0.5 wins, then the lower
+  point. Probabilities are distinct by exact double equality. *(my call)*
 - `best_threshold` and `calibration` are computed even when a `threshold` is given, so a user can
   see how their own cutoff compares. *(my call)*
 - Agreement is the objective because the maintainer said both errors are about equally bad.
-- When the winning cutoff is the one above every prediction, `best_threshold` is reported as that
-  cutoff. Its exact value is left to the builder; something like the maximum prediction + 1e-9,
-  capped at 1, works.
 
 Overload: `decision_eval_binary(label BOOLEAN, prediction BOOLEAN)` evaluates saved `decision()`
 outputs. In that form `best_threshold`, `threshold`, and `calibration` are NULL. *(my call)*

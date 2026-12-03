@@ -210,7 +210,10 @@ def dry(sql, fail=None, prefix=setup, args='', **kw):
 try:
     b1 = "SELECT * FROM (VALUES (true,0.9),(true,0.8),(false,0.7),(true,0.6),(false,0.4),(true,0.3),(false,0.2),(false,0.1)) t(l,p)"
     e = run(f"SELECT e.n::BIGINT AS n, e.positives::BIGINT AS positives, e.best_threshold, e.threshold, e.agreement, e.kappa, e.precision, e.recall, len(e.calibration) AS bins FROM (SELECT decision_eval_binary(l,p) AS e FROM ({b1}))")[0]
-    assert e == {'n': 8, 'positives': 4, 'best_threshold': 0.6, 'threshold': 0.6, 'agreement': 0.75, 'kappa': 0.5, 'precision': 0.75, 'recall': 0.75, 'bins': 8}, e
+    assert e == {'n': 8, 'positives': 4, 'best_threshold': 0.5, 'threshold': 0.5, 'agreement': 0.75, 'kappa': 0.5, 'precision': 0.75, 'recall': 0.75, 'bins': 8}, e
+    # Every cutoff in (0.1, 0.9] agrees fully; the one closest to 0.5 is 0.5 itself, not the observed 0.9.
+    e = run("SELECT e.best_threshold AS t, e.agreement AS a FROM (SELECT decision_eval_binary(l,p) AS e FROM (VALUES (false,0.1),(true,0.9)) t(l,p))")[0]
+    assert e == {'t': 0.5, 'a': 1.0}, e
     e = run(f"SELECT (decision_eval_binary(l,p,0.75)).recall AS r FROM ({b1})")[0]
     assert e['r'] == 0.5
     rows = run(f"SELECT v, (decision_eval_binary(l,p)).agreement AS a FROM (SELECT *, 'x' AS v FROM ({b1}) UNION ALL SELECT true, 0.9, 'y') GROUP BY v ORDER BY v")
