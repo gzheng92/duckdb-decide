@@ -21,7 +21,7 @@ provider credentials before evaluating rows; see [Setting API keys](#setting-api
 TypeSafe Jev, provider files, `decision_providers()`, and per-provider secret
 scopes need extension 0.2.1 or later. `decision_choice_detail`,
 `decision_score_detail`, `decisions_concurrency`, and per-provider request limits
-need 0.2.2 or later. Check your installed version with
+need 0.2.2 or later. `decision_dry_run` needs 0.2.3 or later. Check your installed version with
 `SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'decide';`
 and run `UPDATE EXTENSIONS (decide);` to pick up the latest community build.
 
@@ -246,6 +246,7 @@ small C++ class registered in `WireFormats()` in `src/include/providers.hpp`.
 | `decision_choice_detail(input, question, labels)` | STRUCT(choice, confidence, probabilities, model) |
 | `decision_score_detail(input, question, ordered_labels)` | STRUCT(score, confidence, probabilities, model) |
 | `decision_answers(input, questions_json)` | VARCHAR containing the answers JSON array |
+| `decision_dry_run(query[, price_per_million_tokens := ..., seconds_per_request := ...])` | Table with one row: what `query` would send; see [Dry run](#dry-run) |
 
 Any top-level NULL argument produces SQL NULL without making a request. Empty,
 duplicate, or NULL option labels are errors. Typed functions raise an error on
@@ -360,6 +361,63 @@ C++ symbols, use `EXTENSION_STATIC_BUILD=ON ./scripts/build.sh` to build a large
 binary with DuckDB linked in. CI uses this mode to avoid unresolved RTTI symbols
 when loading into the Linux CLI. C++ extension binaries must match
 the DuckDB version and platform.
+
+### Dry run
+
+`decision_dry_run` runs a SELECT and reports what its decide functions would
+send, without sending anything:
+
+```sql
+FROM decision_dry_run('SELECT decision(description, ''Is this firm environmentally minded?'') FROM firms',
+                      price_per_million_tokens := 1.25, seconds_per_request := 4);
+```
+
+Pass the query as a string, so double each quote inside it. The price and
+seconds are optional. The result is one row:
+
+| Column | Meaning |
+| --- | --- |
+| `exact` | true when the counts are exact; false when they are a lower bound (see below) |
+| `provider`, `model` | the provider and model a real run would use |
+| `calls` | decide function calls, not counting rows skipped for a NULL argument |
+| `rows_sent` | records sent after merging duplicates within each chunk |
+| `duplicates_merged` | `calls - rows_sent` |
+| `requests` | HTTP requests a real run would send |
+| `mb_sent` | total size of the request bodies, in MiB |
+| `largest_request_mb` | size of the largest request body, in MiB |
+| `est_input_tokens` | request bytes / 4, rounded |
+| `est_cost` | `est_input_tokens / 1e6 * price_per_million_tokens`; NULL without a price |
+| `rounds_best`, `rounds_worst` | rounds of requests if chunks run fully in parallel, or one after another |
+| `est_minutes_low`, `est_minutes_high` | the rounds times `seconds_per_request`, in minutes; NULL without seconds |
+
+`est_input_tokens` uses the rough rule of 4 bytes per token, and it and
+`est_cost` cover input only. Real time also depends on rate limits, retries, and
+how fast DuckDB reads the input.
+
+During a dry run every decide function returns NULL. When a decide result feeds
+a filter, sort, join, grouping, or another decide function, even through a CTE
+or subquery, later steps see NULL where a real run sees an answer, so `exact` is
+false and the counts are a lower bound. For example,
+`WHERE decision(a, ...) AND decision(b, ...)` counts no calls for the second
+function. Two decide results combined in CASE, COALESCE, AND, or OR also give
+`exact = false`, because one can decide whether the other runs; so do two decide
+calls in the lambdas of a list function such as `list_filter`. A sort, LIMIT, or
+set operation such as UNION over the results also gives `exact = false`, even
+when the decide results are not part of the sort: the check accepts decide calls
+only in the final projections of the query. A decide result that only reaches
+the output columns, even inside a cast or a CASE with no other decide result,
+keeps `exact` true.
+
+- The whole query runs, including reading all of its input, so a dry run is free
+  but not instant.
+- A SELECT that calls functions with side effects, such as `nextval`, still runs
+  them.
+- The query runs on a separate connection, so it does not see temporary tables
+  or views, or uncommitted changes in an open transaction. Use a real table or a
+  file instead.
+- It needs no API key and sends nothing.
+
+> **Version note:** added in 0.2.3.
 
 ## Tests
 

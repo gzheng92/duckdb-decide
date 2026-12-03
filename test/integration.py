@@ -3,7 +3,9 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -181,14 +183,14 @@ SET decisions_endpoint='http://127.0.0.1:{server.server_port}/v1/systemone';
 CREATE SECRET (TYPE decisions, API_KEY 'jev-key');
 """
 
-def run(sql, fail=None, prefix=setup, env=None):
+def run(sql, fail=None, prefix=setup, env=None, db=None):
     clean = {'OPENAI_API_KEY': '', 'CLOUDFLARE_API_TOKEN': '', 'CLOUDFLARE_ACCOUNT_ID': '', 'TYPESAFE_API_KEY': ''}
-    p = subprocess.run([CLI, '-unsigned', '-json', '-c', prefix + sql], capture_output=True, text=True,
+    p = subprocess.run([CLI] + ([db] if db else []) + ['-unsigned', '-json', '-c', prefix + sql], capture_output=True, text=True,
                        env={**os.environ, **clean, **(env or {})})
     if fail:
         assert p.returncode and fail in p.stderr, (sql, p.stderr)
         assert 'INTERNAL Error' not in p.stderr, (sql, p.stderr)
-        return
+        return p.stderr
     assert p.returncode == 0, p.stderr
     output = p.stdout.strip()
     values = []
@@ -198,6 +200,12 @@ def run(sql, fail=None, prefix=setup, env=None):
         values.append(value)
         output = output[end:].lstrip()
     return values[-1]
+
+def dry(sql, fail=None, prefix=setup, args='', **kw):
+    quoted = sql.replace("'", "''")
+    out = run(f"FROM decision_dry_run('{quoted}'{args})", fail=fail, prefix=prefix, **kw)
+    # The CLI's JSON writes UBIGINT as a string; read the counts back as numbers.
+    return out if fail else {k: int(v) if isinstance(v, str) and v.isdigit() else v for k, v in out[0].items()}
 
 try:
     assert run("SELECT decision('yes','Is it true?') AS v")[0]['v'] is True
@@ -464,6 +472,128 @@ CREATE SECRET only_jev (TYPE decisions, API_KEY 'jev-key', SCOPE 'decisions://je
     assert [(p['name'], p['format'], p['default_model'], p['max_questions']) for p in providers] == [
         ('cloudflare', 'systemone', 'clef', 64), ('jev', 'systemone', 'jev-latest', None), ('openai', 'openai', 'gpt-6-luna', 400)]
     assert providers[0]['secret_keys'] == 'api_key,account_id' and providers[1]['key_env'] == 'TYPESAFE_API_KEY'
+    two = json.dumps([{'type':'predicate','name':'one','instructions':'Q'}, {'type':'predicate','name':'two','instructions':'Q2'}])
+    parity = [
+        (setup, requests, "SELECT decision_prob('row ' || i,'Q') AS v FROM range(45) t(i)"),
+        (setup, requests, "SELECT decision_prob('row ' || i,'Q') AS v FROM range(2065) t(i)"),
+        (setup, requests, "SELECT decision_prob('row ' || (i % 3),'Q') AS v FROM range(12) t(i)"),
+        (setup, requests, "SET decisions_batch_size=3; SELECT decision_prob(CASE WHEN i % 2=0 THEN NULL ELSE 'row ' || i END,'Q') FROM range(11) t(i)"),
+        (setup, requests, "SELECT decision_prob(repeat('x',3000000) || i,'Q') FROM range(6) t(i)"),
+        (setup, requests, f"SELECT decision_answers('x','{two}') FROM range(5)"),
+        (clef_setup, clef_requests, "SET decisions_batch_size=128; SELECT decision_prob('row ' || i,'Q') FROM range(130) t(i)"),
+    ]
+    def rows_in(body):
+        """Rows one logged request carried: a batched request asks one question per row."""
+        try:
+            return len(body['questions']) if 'rows' in json.loads(body.get('input', body.get('state'))) else 1
+        except (ValueError, TypeError):
+            return 1
+    for prefix, log, sql in parity:
+        before = len(log); run(sql, prefix=prefix); sent = log[before:]
+        *settings, select = sql.split('; ')
+        before = len(log)
+        d = dry(select, prefix=prefix + ''.join(s + ';\n' for s in settings))
+        assert len(log) == before, sql  # a dry run sends nothing
+        assert d['requests'] == len(sent), (sql, d)
+        assert d['rows_sent'] == sum(rows_in(b) for b in sent), (sql, d)
+    d = dry("SELECT decision_prob('row ' || (i % 3),'Q') AS v FROM range(12) t(i)")
+    assert (d['calls'], d['rows_sent'], d['duplicates_merged'], d['requests']) == (12, 3, 9, 1), d
+    assert (d['provider'], d['model']) == ('openai', 'gpt-6-luna')
+    d = dry("SELECT decision_prob(CASE WHEN i % 2=0 THEN NULL ELSE 'row ' || i END,'Q') FROM range(11) t(i)", prefix=setup + 'SET decisions_batch_size=3;\n')
+    assert (d['calls'], d['rows_sent'], d['requests']) == (5, 5, 2), d
+    d = dry("SELECT decision_prob(repeat('x',3000000) || i,'Q') FROM range(6) t(i)")
+    assert d['requests'] == 2 and 17 < d['mb_sent'] < 18 and 8 < d['largest_request_mb'] <= 9, d
+    assert d['est_input_tokens'] == round(d['mb_sent'] * 1048576 / 4)
+    # No key, no secret, external access off: still free and still works.
+    bare = f"LOAD '{EXT}';\n"
+    bare_endpoint = bare + "SET decisions_endpoint='%s';\n"
+    assert dry("SELECT decision_prob('row ' || i,'Q') FROM range(45) t(i)", prefix=bare)['requests'] == 3
+    assert dry("SELECT decision_prob('x','Q')", prefix=setup + 'SET enable_external_access=false;\n')['requests'] == 1
+    # Only one SELECT is accepted, and nothing runs when it is refused.
+    for bad in ["CREATE TABLE made AS SELECT decision_prob('x','Q')", "SELECT 1; SELECT 2", "SET decisions_batch_size=5", "PRAGMA version"]:
+        dry(bad, fail='decision_dry_run accepts a single SELECT statement')
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, 'guard.duckdb')
+        dry("CREATE TABLE made AS SELECT decision_prob('x','Q')", db=db, fail='decision_dry_run accepts a single SELECT statement')
+        assert run("SELECT count(*) AS n FROM duckdb_tables() WHERE table_name='made'", db=db)[0]['n'] == 0
+    # An error in the query points into the query, not at the caret under decision_dry_run(.
+    err = dry("SELECT a FROM t WHERE nope = 1", prefix=setup + "CREATE TABLE t(a INT);\n", fail='nope')
+    assert '^' not in err and 'location' not in err, err
+    # The endpoint checks a real run makes before sending apply, without the key check.
+    dry("SELECT decision_prob('x','Q')", prefix=bare_endpoint % 'https://evil.example/v1', fail='loopback mock server')
+    dry("SELECT decision_prob('x','Q')", prefix=bare_endpoint % 'http://127.0.0.1:1@evil.example/v1', fail='Invalid endpoint authority')
+    # Real-run errors before sending show up for free.
+    dry("SELECT decision_choice('x','Q',['only'])", fail='OpenAI Decisions needs at least 2 choices')
+    dry("SELECT decision_prob(repeat('x',10000000),'Q')", fail='Request exceeds the 9 MiB request limit for OpenAI Decisions')
+    dry("SELECT decision_prob('x','Q')", prefix=clef_setup + "SET decisions_model='gpt';\n", fail='clef-flash')
+    dry("SELECT decision_prob('x','Q')", prefix=bare + "SET decisions_provider='jev'; SET decisions_model='../admin';\n", fail="Invalid decisions_model '../admin'")
+    # No decide calls: zeros, with provider and model filled.
+    d = dry("SELECT 42 AS answer")
+    assert (d['calls'], d['requests'], d['mb_sent'], d['provider']) == (0, 0, 0, 'openai'), d
+    # Counting never leaks into the caller's session.
+    before = len(requests)
+    run("FROM decision_dry_run('SELECT decision_prob(''x'',''Q'')'); SELECT decision_prob('yes','Q') AS v")
+    assert len(requests) == before + 1
+    # Settings, search path and current schema follow the caller; temp tables do not.
+    d = dry("SELECT decision_prob('row ' || i,'Q') FROM t", prefix=setup + "CREATE SCHEMA s; CREATE TABLE s.t AS SELECT range AS i FROM range(4); USE s; SET decisions_batch_size=1;\n")
+    assert d['requests'] == 4, d
+    dry("SELECT decision_prob('x','Q') FROM tmp", prefix=setup + "CREATE TEMP TABLE tmp AS SELECT 1;\n", fail='tmp')
+    two_schemas = setup + "CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE TABLE s2.t AS SELECT range AS i FROM range(100); CREATE TABLE main.t AS SELECT range AS i FROM range(3); SET search_path='s1,s2';\n"
+    assert run("SELECT count(*) AS n FROM t", prefix=two_schemas)[0]['n'] == 100
+    assert dry("SELECT decision_prob('row ' || i,'Q') FROM t", prefix=two_schemas)['calls'] == 100
+    # Inside an open transaction only committed rows are seen, and nothing hangs.
+    d = dry("SELECT decision_prob('row ' || i,'Q') FROM c", prefix=setup + "SET decisions_batch_size=1; CREATE TABLE c AS SELECT range AS i FROM range(4); BEGIN; INSERT INTO c SELECT range FROM range(4, 8);\n")
+    assert d['calls'] == 4, d
+    # Cost and time estimates.
+    sql = "SELECT decision_prob('row ' || i,'Q') FROM range(2065) t(i)"
+    # 2,065 rows come as chunks of 2,048 and 17 rows: 103 + 1 requests at batch size 20.
+    d = dry(sql, prefix=setup + 'SET threads=1;\n')
+    assert d['est_cost'] is None and d['est_minutes_low'] is None and d['est_minutes_high'] is None
+    assert (d['rounds_best'], d['rounds_worst']) == (26, 27), d  # best = max(ceil(104/4), ceil(103/4)); worst = 26 + 1
+    d = dry(sql, args=', price_per_million_tokens := 2.0, seconds_per_request := 3.0', prefix=setup + 'SET threads=1;\n')
+    assert abs(d['est_cost'] - d['est_input_tokens'] / 1e6 * 2.0) < 1e-9
+    assert abs(d['est_minutes_low'] - d['rounds_best'] * 3.0 / 60) < 1e-9 and abs(d['est_minutes_high'] - d['rounds_worst'] * 3.0 / 60) < 1e-9
+    d = dry(sql, prefix=setup + 'SET threads=4; SET decisions_concurrency=8;\n')
+    # 2,065 rows -> chunks of 2048 and 17 -> 103 + 1 requests; worst = ceil(103/8) + ceil(1/8) = 13 + 1
+    assert d['rounds_worst'] == 14 and d['rounds_best'] == max(-(-104 // 32), 13) == 13, d
+    assert dry("SELECT 1", args=', seconds_per_request := 2.0')['est_minutes_high'] == 0
+    for bad in ['price_per_million_tokens := -1', 'seconds_per_request := -0.5', "price_per_million_tokens := 'nan'::DOUBLE", "seconds_per_request := 'inf'::DOUBLE"]:
+        dry("SELECT 1", args=', ' + bad, fail='must be a finite number of zero or more')
+    # exact: true only when every decide result feeds just the output columns.
+    ex = lambda sql, **kw: dry(sql, **kw)['exact']
+    src = " FROM (VALUES ('row 1'), ('row 2')) t(x)"
+    assert ex("SELECT 42") is True
+    assert ex("SELECT decision_prob(x,'Q') AS v" + src) is True
+    assert ex("SELECT CAST(decision_prob(x,'Q') AS VARCHAR) AS a, CASE WHEN decision(x,'Q') THEN 1 ELSE 0 END AS b" + src) is True
+    assert ex("SELECT x" + src + " WHERE decision(x,'Q')") is False
+    assert ex("SELECT x" + src + " WHERE decision(x,'Q1') AND decision(x,'Q2')") is False
+    assert ex("SELECT x" + src + " ORDER BY decision_prob(x,'Q') LIMIT 1") is False
+    assert ex("SELECT decision_choice(x,'Q',['a','b']) AS c, count(*)" + src + " GROUP BY ALL") is False
+    assert ex("SELECT decision_prob(decision_choice(x,'Q',['a','b']),'Q2')" + src) is False
+    # Two decide calls under CASE, COALESCE, AND or OR: one can decide whether the other runs.
+    assert ex("SELECT CASE WHEN decision(x,'Q') THEN decision_prob(x,'Q2') END" + src) is False
+    assert ex("SELECT COALESCE(decision_prob(x,'Q1'), decision_prob(x,'Q2'))" + src) is False
+    assert ex("SELECT decision(x,'Q1') AND decision(x,'Q2')" + src) is False
+    # A decide result passed up from a lower projection still counts as a decide call.
+    vals = " FROM (VALUES ('r1'),('r2')) t(x)"
+    assert ex("WITH d AS (SELECT decision_choice(x,'Q',['a','b']) c" + vals + ") SELECT decision_prob(c,'Q2') FROM d") is False
+    assert ex("SELECT decision_prob(c,'Q2') FROM (SELECT decision_choice(x,'Q',['a','b']) c" + vals + ") d") is False
+    assert ex("WITH d AS (SELECT x, decision(x,'Q') a" + vals + ") SELECT CASE WHEN a THEN decision_prob(x,'Q2') END FROM d") is False
+    assert ex("WITH d AS (SELECT decision_prob(x,'Q') v" + vals + ") SELECT v + 1 FROM d") is True
+    # A list lambda runs a decide call per element, and list_filter keeps elements by a decide result.
+    assert ex("SELECT list_transform(list_filter([x, x||'z'], lambda e: decision(e,'q')), lambda y: decision(y,'r'))" + src) is False
+    assert ex("SELECT x" + src + " WHERE len(list_filter([x], lambda e: decision(e,'q'))) > 0") is False
+    assert ex("SELECT list_transform([x, x||'z'], lambda e: decision(e,'q'))" + src) is True
+    # Ctrl-C stops a dry run: its query runs on an internal connection, which must see the interrupt.
+    p = subprocess.Popen([CLI, '-unsigned', '-c', setup + "FROM decision_dry_run('SELECT sum(a.range*b.range) FROM range(200000) a, range(200000) b');"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1.5)
+    p.send_signal(signal.SIGINT)
+    try:
+        p.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        p.kill(); p.wait()
+        raise AssertionError('decision_dry_run kept running after SIGINT')
     print('Passed SQL/HTTP integration checks, including batching, NULL mapping, chunk boundaries, payload splitting, and failures; no live API requests.')
 finally:
     server.shutdown()

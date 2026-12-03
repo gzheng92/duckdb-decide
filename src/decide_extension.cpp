@@ -7,6 +7,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "client.hpp"
+#include "dry_run.hpp"
 #include "provider_specs.hpp" // generated from providers/*.json at configure time
 #include <atomic>
 #include <cstdlib>
@@ -28,9 +29,9 @@ static unique_ptr<BaseSecret> CreateSecret(ClientContext &, CreateSecretInput &i
     secret->redact_keys.insert("api_key");
     return std::move(secret);
 }
-static decide::Config Configuration(ClientContext &context) {
+decide::Config Configuration(ClientContext &context, bool counting) {
     Value access;
-    if (context.TryGetCurrentSetting("enable_external_access", access) && !access.GetValue<bool>()) throw PermissionException("Decisions requires external access");
+    if (!counting && context.TryGetCurrentSetting("enable_external_access", access) && !access.GetValue<bool>()) throw PermissionException("Decisions requires external access");
     Value setting;
     auto name = context.TryGetCurrentSetting("decisions_provider", setting) ? setting.ToString() : string("openai");
     decide::Config config;
@@ -39,6 +40,7 @@ static decide::Config Configuration(ClientContext &context) {
     if (context.TryGetCurrentSetting("decisions_model", setting)) config.model = setting.ToString();
     if (context.TryGetCurrentSetting("decisions_endpoint", setting)) config.endpoint = setting.ToString();
     if (config.endpoint == spec.url) config.endpoint.clear(); // explicitly set to the provider's own URL
+    if (counting) return config; // nothing is sent, so no key is read
     // A secret scoped to decisions://<provider> wins over one scoped to all providers.
     KeyValueSecretReader reader(DatabaseInstance::GetDatabase(context), "decisions", "decisions://" + spec.name);
     reader.TryGetSecretKey("api_key", config.key);
@@ -105,6 +107,7 @@ struct PendingBatch {
     vector<PendingRow *> rows;
     string input;
     Json questions;
+    size_t bytes; // encoded request body
 };
 // Split large batches before issuing any requests. A singleton keeps the original
 // input and question, so batch_size=1 is a direct comparison baseline.
@@ -130,6 +133,7 @@ static void PlanBatch(const decide::Config &config, const vector<PendingRow *> &
         batch.input = Json({{"rows", evidence}}).dump();
     }
     auto bytes = config.provider->wire->Encode(config.Model(), batch.input, batch.questions).dump().size();
+    batch.bytes = bytes;
     if (bytes > config.MaxBytes()) {
         if (rows.size() == 1) throw std::runtime_error("Request exceeds " + config.LimitText());
         auto middle = rows.begin() + rows.size() / 2;
@@ -146,12 +150,16 @@ struct Request {
 // Sends a chunk's requests, up to decisions_concurrency at a time, and returns the answers in
 // request order. The first failure, or an interrupt, stops new requests and aborts the ones in
 // flight; that first error is the one reported.
-static vector<Json> EvaluateAll(ClientContext &context, const decide::Config &config, const vector<Request> &requests,
-                                vector<string> *models = nullptr) {
+static uint64_t Concurrency(ClientContext &context) {
     Value setting;
     context.TryGetCurrentSetting("decisions_concurrency", setting);
     auto limit = setting.GetValue<uint64_t>();
     if (limit < 1 || limit > 32) throw std::runtime_error("decisions_concurrency must be between 1 and 32");
+    return limit;
+}
+static vector<Json> EvaluateAll(ClientContext &context, const decide::Config &config, const vector<Request> &requests,
+                                vector<string> *models = nullptr) {
+    auto limit = Concurrency(context);
     decide::InitHttp();
     vector<Json> answers(requests.size());
     if (models) models->assign(requests.size(), string());
@@ -191,6 +199,8 @@ static vector<Json> EvaluateAll(ClientContext &context, const decide::Config &co
 template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state, Vector &result) {
     result.SetVectorType(VectorType::FLAT_VECTOR);
     try {
+        // Set only on decision_dry_run's internal connection: plan as usual, then count instead of sending.
+        auto dry = state.GetContext().registered_state->Get<DryRunState>(DryRunState::KEY);
         vector<PendingRow> pending;
         pending.reserve(args.size());
         // Validate the entire chunk before making paid requests.
@@ -224,7 +234,14 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
             pending.push_back({row, std::move(input), std::move(questions), threshold});
         }
         if (pending.empty()) return;
-        auto config = Configuration(state.GetContext());
+        auto config = Configuration(state.GetContext(), dry != nullptr);
+        auto count = [&](uint64_t rows_sent, const vector<uint64_t> &bytes) {
+            decide::ValidateEndpoint(config);
+            decide::ValidateModel(config);
+            Concurrency(state.GetContext());
+            dry->Record(pending.size(), rows_sent, bytes);
+            for (const auto &row : pending) result.SetValue(row.row, Value());
+        };
         // Check provider limits for every row before any paid request is sent.
         for (const auto &row : pending) decide::CheckLimits(config.Spec(), row.questions);
         if (MODE == Mode::Answers) {
@@ -237,6 +254,11 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
                 auto inserted = index.emplace(std::make_pair(row.input, row.questions.dump()), requests.size());
                 if (inserted.second) requests.push_back({&row.input, &row.questions});
                 slot.push_back(inserted.first->second);
+            }
+            if (dry) {
+                vector<uint64_t> bytes;
+                for (const auto &r : requests) bytes.push_back(config.provider->wire->Encode(config.Model(), *r.input, *r.questions).dump().size());
+                return count(requests.size(), bytes);
             }
             auto answers = EvaluateAll(state.GetContext(), config, requests);
             for (idx_t i = 0; i < pending.size(); ++i) result.SetValue(pending[i].row, Value(answers[slot[i]].dump()));
@@ -264,6 +286,12 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
                 auto end = MinValue<idx_t>(start + batch_size, rows.size());
                 PlanBatch(config, vector<PendingRow *>(rows.begin() + start, rows.begin() + end), batches);
             }
+        }
+        if (dry) {
+            uint64_t rows_sent = 0;
+            vector<uint64_t> bytes;
+            for (const auto &batch : batches) { rows_sent += batch.rows.size(); bytes.push_back(batch.bytes); }
+            return count(rows_sent, bytes);
         }
         vector<Request> requests;
         for (const auto &batch : batches) requests.push_back({&batch.input, &batch.questions});
@@ -353,6 +381,7 @@ static void LoadInternal(ExtensionLoader &loader) {
     auto add = [&](const char *name, vector<LogicalType> args, LogicalType output, scalar_function_t fun) {
         loader.RegisterFunction(make(name, std::move(args), std::move(output), fun));
     };
+    // A new decide function must also be listed in DecideFunctionNames() (dry_run.cpp).
     add("decision", {LogicalType::ANY, LogicalType::VARCHAR}, LogicalType::BOOLEAN, Execute<Mode::Predicate>);
     loader.AddFunctionOverload(make("decision", {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::DOUBLE}, LogicalType::BOOLEAN, Execute<Mode::Predicate>));
     add("decision_prob", {LogicalType::ANY, LogicalType::VARCHAR}, LogicalType::DOUBLE, Execute<Mode::Probability>);
@@ -362,6 +391,7 @@ static void LoadInternal(ExtensionLoader &loader) {
     add("decision_score_detail", {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR)}, DetailType(false), Execute<Mode::ScoreDetail>);
     add("decision_answers", {LogicalType::ANY, LogicalType::VARCHAR}, LogicalType::VARCHAR, Execute<Mode::Answers>);
     loader.RegisterFunction(TableFunction("decision_providers", {}, ProvidersScan, ProvidersBind, ProvidersInit));
+    RegisterDryRun(loader);
 }
 void DecideExtension::Load(ExtensionLoader &loader) { LoadInternal(loader); }
 std::string DecideExtension::Name() { return "decide"; }
