@@ -2,6 +2,7 @@
 #include "duckdb.hpp"
 
 namespace duckdb {
+void RegisterEvaluateFunctions(ExtensionLoader &loader);
 class DecideExtension : public Extension {
 public:
     void Load(ExtensionLoader &loader) override;

@@ -8,6 +8,7 @@
 #include <curl/curl.h>
 #include <cmath>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -43,17 +44,9 @@ struct Config {
         return url;
     }
 };
-inline void Validate(const Config &c) {
+// The model checks, which need no key or endpoint: a dry run makes them too.
+inline void ValidateModel(const Config &c) {
     const auto &s = c.Spec();
-    // The endpoint is checked first: it decides where the key would be sent.
-    if (!c.endpoint.empty()) {
-        if (c.endpoint.rfind("http://127.0.0.1:", 0) != 0) throw std::runtime_error("Endpoint must be the provider's default or a loopback mock server");
-        auto start = c.endpoint.find("://") + 3;
-        auto end = c.endpoint.find('/', start);
-        if (c.endpoint.substr(start, end - start).find('@') != std::string::npos) throw std::runtime_error("Invalid endpoint authority");
-    }
-    if (c.key.empty()) throw std::runtime_error("Create a decisions secret or set " + s.key_env);
-    if (c.key.find_first_of("\r\n") != std::string::npos) throw std::runtime_error("Invalid API key");
     auto model = c.Model();
     if (!s.models.empty() && std::find(s.models.begin(), s.models.end(), model) == s.models.end()) {
         std::string list;
@@ -61,6 +54,22 @@ inline void Validate(const Config &c) {
         throw std::runtime_error("decisions_model for " + s.display_name + " must be one of " + list);
     }
     if (!SafeModelId(model, s.url.find("{model}") != std::string::npos)) throw std::runtime_error("Invalid decisions_model '" + model + "'");
+}
+// The endpoint checks, which need no key: a dry run makes them too.
+inline void ValidateEndpoint(const Config &c) {
+    if (c.endpoint.empty()) return;
+    if (c.endpoint.rfind("http://127.0.0.1:", 0) != 0) throw std::runtime_error("Endpoint must be the provider's default or a loopback mock server");
+    auto start = c.endpoint.find("://") + 3;
+    auto end = c.endpoint.find('/', start);
+    if (c.endpoint.substr(start, end - start).find('@') != std::string::npos) throw std::runtime_error("Invalid endpoint authority");
+}
+inline void Validate(const Config &c) {
+    const auto &s = c.Spec();
+    // The endpoint is checked first: it decides where the key would be sent.
+    ValidateEndpoint(c);
+    if (c.key.empty()) throw std::runtime_error("Create a decisions secret or set " + s.key_env);
+    if (c.key.find_first_of("\r\n") != std::string::npos) throw std::runtime_error("Invalid API key");
+    ValidateModel(c);
     for (const auto &param : s.params) {
         auto it = c.params.find(param.name);
         if (it == c.params.end() || it->second.empty())
@@ -68,16 +77,21 @@ inline void Validate(const Config &c) {
         if (!std::regex_match(it->second, std::regex(param.pattern))) throw std::runtime_error("Invalid " + param.name + " for " + s.display_name);
     }
 }
-inline Json Question(const std::string &type, const std::string &instructions, const Json &labels = nullptr) {
+inline Json Question(const std::string &type, const std::string &instructions, const Json &labels = nullptr, const Json &descriptions = nullptr) {
     if (instructions.empty()) throw std::runtime_error("Question must not be empty");
     Json q = {{"type", type}, {"name", "decision"}, {"instructions", instructions}};
     if (type == "choice" || type == "score") {
         if (!labels.is_array() || labels.size() < (type == "score" ? 2u : 1u)) throw std::runtime_error("Insufficient choices or score levels");
+        if (!descriptions.is_null() && (!descriptions.is_array() || descriptions.size() != labels.size())) throw std::runtime_error("Descriptions must match labels");
         Json options = Json::array();
+        size_t at = 0;
         for (const auto &label : labels) {
+            const Json &given = descriptions.is_null() ? Json(nullptr) : descriptions[at];
+            at++;
             if (!label.is_string() || label.get<std::string>().empty()) throw std::runtime_error("Labels must be nonempty strings");
+            if (!given.is_null() && (!given.is_string() || given.get<std::string>().empty())) throw std::runtime_error("Descriptions must be nonempty strings");
             for (const auto &option : options) if (option[type == "choice" ? "value" : "label"] == label) throw std::runtime_error("Labels must be unique");
-            options.push_back({{type == "choice" ? "value" : "label", label}, {"description", label}});
+            options.push_back({{type == "choice" ? "value" : "label", label}, {"description", given.is_null() ? label : given}});
         }
         q[type == "choice" ? "choices" : "levels"] = options;
     }
@@ -194,6 +208,35 @@ inline bool QuotaExhausted(const std::string &body) {
         if (error.contains(field) && error[field] == "insufficient_quota") return true;
     return false;
 }
+// How a failed decision is classified. Fatal ends the query in any mode; the rest are per-row
+// failures that the continue mode records instead of throwing. Fatal is never shown to users.
+enum class ErrorKind { Fatal, Invalid, TooLarge, Refusal, BadAnswer, Rejected, Network, NotSent };
+inline const char *KindName(ErrorKind k) {
+    switch (k) {
+    case ErrorKind::Fatal: return "fatal";
+    case ErrorKind::Invalid: return "invalid";
+    case ErrorKind::TooLarge: return "too_large";
+    case ErrorKind::Refusal: return "refusal";
+    case ErrorKind::BadAnswer: return "bad_answer";
+    case ErrorKind::Rejected: return "rejected";
+    case ErrorKind::Network: return "network";
+    case ErrorKind::NotSent: return "not_sent";
+    }
+    return "fatal";
+}
+struct DecisionError : std::runtime_error {
+    ErrorKind kind;
+    std::string request_id;
+    DecisionError(ErrorKind kind, const std::string &message, std::string request_id = "")
+        : std::runtime_error(message), kind(kind), request_id(std::move(request_id)) {}
+};
+// Classifies a non-2xx status: credentials and exhausted quota fail the query, transient
+// statuses are network failures, and any other 4xx means the provider rejected the request.
+inline ErrorKind StatusKind(long status, const std::string &body) {
+    if (status == 401 || status == 403 || (status == 429 && QuotaExhausted(body))) return ErrorKind::Fatal;
+    if (status == 408 || status == 429 || (status >= 500 && status <= 599)) return ErrorKind::Network;
+    return ErrorKind::Rejected;
+}
 // A short, single-line explanation from an error body: TypeSafe's "detail", OpenAI's
 // error.message, or Cloudflare's errors[0].message. Empty when the body has none.
 inline std::string ErrorDetail(const std::string &body, const std::string &key) {
@@ -225,11 +268,8 @@ inline void InitHttp() {
     static const auto initialized = [] { if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) throw std::runtime_error("HTTP initialization failed"); return true; }();
     (void)initialized;
 }
-// served_model, when given, receives the model id the response names (often a resolved version
-// of an alias such as jev-latest), or the requested model when the response names none.
-inline Json Evaluate(const Config &c, const std::string &input, const Json &questions, const Cancelled &cancelled = Cancelled(),
-                     std::string *served_model = nullptr) {
-    Validate(c);
+// Throws when a question list does not have the shape every provider needs.
+inline void CheckQuestions(const Json &questions) {
     if (!questions.is_array() || questions.empty()) throw std::runtime_error("Questions must be a nonempty array");
     for (const auto &q : questions) {
         if (!q.is_object() || !q.contains("type") || !q.contains("instructions")) throw std::runtime_error("Invalid decision question");
@@ -237,11 +277,19 @@ inline Json Evaluate(const Config &c, const std::string &input, const Json &ques
         if (q["type"] == "choice" && (!q.contains("choices") || !q["choices"].is_array() || q["choices"].empty())) throw std::runtime_error("Missing choices");
         if (q["type"] == "score" && (!q.contains("levels") || !q["levels"].is_array() || q["levels"].size() < 2)) throw std::runtime_error("Missing score levels");
     }
+}
+// served_model, when given, receives the model id the response names (often a resolved version
+// of an alias such as jev-latest), or the requested model when the response names none.
+// request_id, when given, receives the request id of the response that was returned, if any.
+inline Json Evaluate(const Config &c, const std::string &input, const Json &questions, const Cancelled &cancelled = Cancelled(),
+                     std::string *served_model = nullptr, std::string *request_id = nullptr) {
+    Validate(c);
+    CheckQuestions(questions);
     CheckLimits(c.Spec(), questions);
     InitHttp();
     if (cancelled && cancelled()) throw CancelledError();
     auto payload = c.provider->wire->Encode(c.Model(), input, questions).dump();
-    if (payload.size() > c.MaxBytes()) throw std::runtime_error("Request exceeds " + c.LimitText());
+    if (payload.size() > c.MaxBytes()) throw DecisionError(ErrorKind::TooLarge, "Request exceeds " + c.LimitText());
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
     if (!curl) throw std::runtime_error("HTTP initialization failed");
     auto *raw = curl_slist_append(nullptr, "Content-Type: application/json");
@@ -270,15 +318,15 @@ inline Json Evaluate(const Config &c, const std::string &input, const Json &ques
         curl_easy_setopt(curl.get(), CURLOPT_HEADERDATA, &received);
         auto code = curl_easy_perform(curl.get());
         if (code == CURLE_ABORTED_BY_CALLBACK) throw CancelledError();
-        if (code != CURLE_OK) throw std::runtime_error(c.Name() + " transport failed; request not retried");
+        if (code != CURLE_OK) throw DecisionError(ErrorKind::Network, c.Name() + " transport failed; request not retried");
         long status; curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
         // 429 (rate limited), 503 (OpenAI: overloaded) and 529 (System One: overloaded) mean the
         // request was not processed, so a retry cannot double-bill. Wait at least as long as the
         // server asks, up to a cap. A 429 for an exhausted quota will not clear, so it fails at once.
         bool busy = (status == 429 && !QuotaExhausted(buffer)) || status == 503 || status == 529;
         if (busy && received.retry_after_ms > MAX_RETRY_WAIT_MS)
-            throw std::runtime_error(c.Name() + " HTTP " + std::to_string(status) + "; server asked to retry after " +
-                                     std::to_string((received.retry_after_ms + 999) / 1000) + " s, so the request was not retried");
+            throw DecisionError(ErrorKind::Network, c.Name() + " HTTP " + std::to_string(status) + "; server asked to retry after " +
+                                std::to_string((received.retry_after_ms + 999) / 1000) + " s, so the request was not retried", received.request_id);
         if (busy && attempt < 2) {
             long wait = std::max<long>(500L * (1 << attempt), received.retry_after_ms);
             // Sleep in short steps so an interrupt or a failed sibling request ends the wait.
@@ -293,20 +341,29 @@ inline Json Evaluate(const Config &c, const std::string &input, const Json &ques
             auto detail = ErrorDetail(buffer, c.key);
             if (!detail.empty()) message += ": " + detail;
             if (!received.request_id.empty()) message += " (request id " + received.request_id + ")";
-            throw std::runtime_error(message);
+            throw DecisionError(StatusKind(status, buffer), message, received.request_id);
         }
         auto response = Json::parse(buffer, nullptr, false);
-        if (response.is_discarded()) throw std::runtime_error("Invalid " + c.Name() + " JSON");
-        auto decoded = c.provider->wire->Decode(response, questions);
-        auto answers = Answers(decoded, questions);
+        if (response.is_discarded()) throw DecisionError(ErrorKind::BadAnswer, "Invalid " + c.Name() + " JSON", received.request_id);
+        Json decoded, answers;
+        try {
+            decoded = c.provider->wire->Decode(response, questions);
+            answers = Answers(decoded, questions);
+        } catch (const CancelledError &) { throw;
+        } catch (const DecisionError &) { throw;
+        } catch (const std::bad_alloc &) { throw;
+        } catch (const std::exception &e) { // includes JSON library errors from a malformed answer
+            throw DecisionError(ErrorKind::BadAnswer, e.what(), received.request_id);
+        }
         if (served_model) {
             *served_model = c.Model();
             if (decoded.is_object() && decoded.contains("model") && decoded["model"].is_string() &&
                 SafeModelId(decoded["model"].get<std::string>(), false))
                 *served_model = decoded["model"].get<std::string>();
         }
+        if (request_id) *request_id = received.request_id;
         return answers;
     }
-    throw std::runtime_error(c.Name() + " retries exhausted");
+    throw DecisionError(ErrorKind::Network, c.Name() + " retries exhausted");
 }
 }

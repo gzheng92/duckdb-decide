@@ -30,7 +30,7 @@ updates the generated listing to describe Cloudflare as well.
 
 The community repository builds for DuckDB's latest stable release. The current
 line is DuckDB `v2.0.0` with extension-ci-tools `v2.0-cyanoptera`, and extension
-releases `0.2.*`. Recheck upstream build inputs when upgrading; C++ extension
+releases `0.3.*` (earlier `0.2.*`). Recheck upstream build inputs when upgrading; C++ extension
 artifacts are version- and platform-specific.
 
 DuckDB versions before 2.0 are no longer supported; the last 1.5.x release is
