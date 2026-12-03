@@ -24,6 +24,6 @@ jobs:
         run: |
           c++ -std=c++17 -Wall -Isrc/include test/evaluate_test.cpp -o "$RUNNER_TEMP/evaluate_test"
           "$RUNNER_TEMP/evaluate_test"
-      - run: ./scripts/build.sh
+      - run: SHELL_EXTENSIONS=json ./scripts/build.sh
       - run: cmake --build build/release --target shell -j 4
       - run: DUCKDB_CLI="$PWD/build/release/duckdb" python3 test/integration.py
