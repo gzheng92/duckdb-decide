@@ -5,6 +5,10 @@ namespace duckdb {
 ErrorLog &GetErrorLog(ClientContext &context) {
     return *context.registered_state->GetOrCreate<ErrorLog>(ErrorLog::KEY); // the registry keeps it alive
 }
+static void CheckOnError(ClientContext &, SetScope, Value &parameter) {
+    auto mode = parameter.ToString();
+    if (mode != "fail" && mode != "null") throw InvalidInputException("decisions_on_error must be 'fail' or 'null'");
+}
 bool KeepGoing(ClientContext &context) {
     Value setting;
     auto mode = context.TryGetCurrentSetting("decisions_on_error", setting) ? setting.ToString() : string("fail");
@@ -45,7 +49,7 @@ static void ErrorsScan(ClientContext &, TableFunctionInput &input, DataChunk &ou
 void RegisterErrorFunctions(ExtensionLoader &loader) {
     DBConfig::GetConfig(loader.GetDatabaseInstance()).AddExtensionOption("decisions_on_error",
         "'fail' stops the query at the first failed row; 'null' returns NULL for failed rows and records why in decision_errors()",
-        LogicalType::VARCHAR, Value("fail"));
+        LogicalType::VARCHAR, Value("fail"), CheckOnError);
     loader.RegisterFunction(TableFunction("decision_errors", {}, ErrorsScan, ErrorsBind, ErrorsInit));
 }
 }

@@ -175,6 +175,7 @@ struct Request {
 struct Outcome {
     Json answers;
     string model;
+    string request_id;
     std::shared_ptr<decide::DecisionError> error;
 };
 static uint64_t Concurrency(ClientContext &context) {
@@ -217,18 +218,18 @@ static vector<Outcome> EvaluateAll(ClientContext &context, const decide::Config 
                 continue;
             }
             try {
-                outcome.answers = decide::Evaluate(config, *requests[i].input, *requests[i].questions, cancelled, &outcome.model);
+                outcome.answers = decide::Evaluate(config, *requests[i].input, *requests[i].questions, cancelled, &outcome.model, &outcome.request_id);
                 if (check) {
                     try {
                         check(outcome.answers, *requests[i].questions);
                     } catch (const std::bad_alloc &) { throw;
-                    } catch (const std::exception &e) { throw decide::DecisionError(decide::ErrorKind::BadAnswer, e.what()); }
+                    } catch (const std::exception &e) { throw decide::DecisionError(decide::ErrorKind::BadAnswer, e.what(), outcome.request_id); }
                 }
                 if (log) log->RequestSucceeded();
             } catch (const decide::DecisionError &e) {
                 if (!log || e.kind == decide::ErrorKind::Fatal) return stop();
                 outcome.error = std::make_shared<decide::DecisionError>(e);
-                log->RequestFailed(e.what());
+                if (e.kind != decide::ErrorKind::TooLarge) log->RequestFailed(e.what()); // never sent, so it does not count
             } catch (...) {
                 return stop();
             }
@@ -305,8 +306,10 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
             auto instructions = args.data[1].GetValue(row).ToString();
             try {
                 Json questions;
-                if (MODE == Mode::Answers) questions = Json::parse(instructions);
-                else {
+                if (MODE == Mode::Answers) {
+                    questions = Json::parse(instructions);
+                    if (keep) decide::CheckQuestions(questions); // 'fail' mode reports these when sending, as before
+                } else {
                     Json labels = nullptr, descriptions = nullptr;
                     if (MODE == Mode::Choice || MODE == Mode::Score || MODE == Mode::ChoiceDetail || MODE == Mode::ScoreDetail) {
                         labels = Json::array();
@@ -362,6 +365,8 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
             for (auto &row : pending) {
                 try {
                     decide::CheckLimits(config.Spec(), row.questions);
+                    // A question list the provider's format cannot encode fails here, not when sending.
+                    if (MODE == Mode::Answers) config.provider->wire->Encode(config.Model(), string(), row.questions);
                     valid.push_back(std::move(row));
                 } catch (const Exception &) { throw;
                 } catch (const std::bad_alloc &) { throw;
@@ -373,14 +378,16 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
         }
         if (MODE == Mode::Answers) {
             // Preserve user-defined names and shared-input semantics for explicit questions.
-            // Identical (input, questions) rows in the chunk are evaluated once.
-            std::map<std::pair<string, string>, idx_t> index;
+            // Identical (input, questions) rows in the chunk are evaluated once: later ones are
+            // copies of the first, which makes the request.
+            std::map<std::pair<string, string>, PendingRow *> first;
             vector<Request> requests;
-            vector<idx_t> slot;
-            for (const auto &row : pending) {
-                auto inserted = index.emplace(std::make_pair(row.input, row.questions.dump()), requests.size());
-                if (inserted.second) requests.push_back({&row.input, &row.questions});
-                slot.push_back(inserted.first->second);
+            vector<PendingRow *> heads;
+            for (auto &row : pending) {
+                auto inserted = first.emplace(std::make_pair(row.input, row.questions.dump()), &row);
+                if (!inserted.second) { inserted.first->second->copies.push_back(&row); continue; }
+                requests.push_back({&row.input, &row.questions});
+                heads.push_back(&row);
             }
             if (dry) {
                 vector<uint64_t> bytes;
@@ -388,10 +395,12 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
                 return count(requests.size(), bytes);
             }
             auto outcomes = EvaluateAll(state.GetContext(), config, requests, log);
-            for (idx_t i = 0; i < pending.size(); ++i) {
-                const auto &outcome = outcomes[slot[i]];
-                if (outcome.error) Fail(*log, result, function, pending[i], *outcome.error);
-                else result.SetValue(pending[i].row, Value(outcome.answers.dump()));
+            for (idx_t i = 0; i < heads.size(); ++i) {
+                const auto &outcome = outcomes[i];
+                if (outcome.error) { Fail(*log, result, function, *heads[i], *outcome.error); continue; }
+                Value answers(outcome.answers.dump());
+                result.SetValue(heads[i]->row, answers);
+                for (const auto *copy : heads[i]->copies) result.SetValue(copy->row, answers);
             }
             return;
         }

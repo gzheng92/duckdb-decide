@@ -268,11 +268,8 @@ inline void InitHttp() {
     static const auto initialized = [] { if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) throw std::runtime_error("HTTP initialization failed"); return true; }();
     (void)initialized;
 }
-// served_model, when given, receives the model id the response names (often a resolved version
-// of an alias such as jev-latest), or the requested model when the response names none.
-inline Json Evaluate(const Config &c, const std::string &input, const Json &questions, const Cancelled &cancelled = Cancelled(),
-                     std::string *served_model = nullptr) {
-    Validate(c);
+// Throws when a question list does not have the shape every provider needs.
+inline void CheckQuestions(const Json &questions) {
     if (!questions.is_array() || questions.empty()) throw std::runtime_error("Questions must be a nonempty array");
     for (const auto &q : questions) {
         if (!q.is_object() || !q.contains("type") || !q.contains("instructions")) throw std::runtime_error("Invalid decision question");
@@ -280,6 +277,14 @@ inline Json Evaluate(const Config &c, const std::string &input, const Json &ques
         if (q["type"] == "choice" && (!q.contains("choices") || !q["choices"].is_array() || q["choices"].empty())) throw std::runtime_error("Missing choices");
         if (q["type"] == "score" && (!q.contains("levels") || !q["levels"].is_array() || q["levels"].size() < 2)) throw std::runtime_error("Missing score levels");
     }
+}
+// served_model, when given, receives the model id the response names (often a resolved version
+// of an alias such as jev-latest), or the requested model when the response names none.
+// request_id, when given, receives the request id of the response that was returned, if any.
+inline Json Evaluate(const Config &c, const std::string &input, const Json &questions, const Cancelled &cancelled = Cancelled(),
+                     std::string *served_model = nullptr, std::string *request_id = nullptr) {
+    Validate(c);
+    CheckQuestions(questions);
     CheckLimits(c.Spec(), questions);
     InitHttp();
     if (cancelled && cancelled()) throw CancelledError();
@@ -356,6 +361,7 @@ inline Json Evaluate(const Config &c, const std::string &input, const Json &ques
                 SafeModelId(decoded["model"].get<std::string>(), false))
                 *served_model = decoded["model"].get<std::string>();
         }
+        if (request_id) *request_id = received.request_id;
         return answers;
     }
     throw DecisionError(ErrorKind::Network, c.Name() + " retries exhausted");

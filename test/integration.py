@@ -105,7 +105,7 @@ class Handler(BaseHTTPRequestHandler):
             overloaded += 1
             if overloaded == 1:  # the first attempt is overloaded; the retry succeeds
                 self.send_response(529); self.send_header('retry-after-ms', '1200'); self.end_headers(); return
-        if text == 'slow-down':
+        if text.startswith('slow-down'):  # trailing text keeps inputs distinct
             self.send_response(429); self.send_header('Retry-After', '120'); self.end_headers(); return
         if text == 'unavailable':
             unavailable += 1
@@ -119,6 +119,15 @@ class Handler(BaseHTTPRequestHandler):
         if text.startswith('reject '):  # 'reject <id>': a 422 carrying request id req_<id>
             self.send_response(422); self.send_header('x-request-id', 'req_' + text[len('reject '):]); self.end_headers()
             self.wfile.write(json.dumps({'error': {'message': 'bad request'}}).encode()); return
+        if text.startswith('slow-missing '):  # 'slow-missing <seconds> <id>': a slow 404, counting overlap
+            with lock:
+                in_flight += 1; peak = max(peak, in_flight)
+            try:
+                time.sleep(float(text.split()[1]))
+            finally:
+                with lock:
+                    in_flight -= 1
+            self.send_response(404); self.end_headers(); return
         if text.strip() == 'not-found':  # trailing spaces keep inputs distinct
             self.send_response(404); self.end_headers(); return
         if text == 'invalid-question':
@@ -165,7 +174,10 @@ class Handler(BaseHTTPRequestHandler):
             answers.append(a)
         if text == 'wrong-name':
             answers[0]['name'] = 'unexpected'
-        self.send_response(200); self.end_headers()
+        self.send_response(200)
+        if text == 'bad-sum':
+            self.send_header('x-request-id', 'req_badsum')
+        self.end_headers()
         self.wfile.write(json.dumps({'answers': answers, 'model': 'gpt-6-luna-2026-10-01'}).encode())
 
 ThreadingHTTPServer.request_queue_size = 64  # the default of 5 drops bursts of concurrent connects
@@ -700,7 +712,8 @@ CREATE SECRET only_jev (TYPE decisions, API_KEY 'jev-key', SCOPE 'decisions://je
     assert run(f"SELECT decision_prob('refuse','Q'); SELECT decision_prob('yes','Q'); {log}", prefix=null)[0]['n'] == 0
     assert run(log, prefix=null)[0]['n'] == 0
     assert run(f"SELECT decision_prob('refuse','Q'); SELECT 1; {log}", prefix=null)[0]['n'] == 1
-    run("SET decisions_on_error='skip'; SELECT decision_prob('x','Q')", fail="decisions_on_error must be 'fail' or 'null'")
+    for bad in ['skip', 'NULL', 'Fail', '']:  # rejected at SET, before any query runs
+        run(f"SET decisions_on_error='{bad}'", fail="decisions_on_error must be 'fail' or 'null'")
     # A 'null'-mode statement whose rows are all NULL still replaces the log.
     assert run(f"SELECT decision_prob('refuse','Q'); SELECT decision_prob(x,'Q') FROM (VALUES (NULL::VARCHAR)) t(x); {log}", prefix=null)[0]['n'] == 0
     # One bad answer fails its whole batch; other batches keep their answers.
@@ -726,6 +739,7 @@ CREATE SECRET only_jev (TYPE decisions, API_KEY 'jev-key', SCOPE 'decisions://je
         assert [(r['x'], r['v']) for r in run(q, prefix=null)] == [(bad, True), ('yes', False)], bad
         e = errors(q.replace(' ORDER BY x', ''))
         assert [(x['input'], x['kind']) for x in e] == [(bad, 'bad_answer')] and text in e[0]['message'], e
+        assert e[0]['request_id'] == ('req_badsum' if bad == 'bad-sum' else None), e  # the mock sends an id for bad-sum only
     # Still fatal in 'null' mode.
     run("SET decisions_batch_size=1; SELECT decision_prob(x,'Q') FROM (VALUES ('yes'), ('unauthorized')) t(x)", prefix=null, fail='HTTP 401')
     run("SELECT decision_prob('no-quota','Q')", prefix=null, fail='exceeded your current quota')
@@ -746,6 +760,45 @@ CREATE SECRET only_jev (TYPE decisions, API_KEY 'jev-key', SCOPE 'decisions://je
     before = len(requests)
     run("SET decisions_batch_size=1; SELECT decision_prob('not-found' || repeat(' ', i),'Q') FROM range(40) t(i)", prefix=null)
     assert 10 <= len(requests) - before <= 13
+    # network failures trip the cutoff too: exactly 10 sent at concurrency 1.
+    before = len(requests)
+    e = run(cut + "SELECT decision_prob('slow-down ' || i,'Q') FROM range(15) t(i); SELECT kind, count(*)::INTEGER AS n FROM decision_errors() GROUP BY kind ORDER BY kind", prefix=null)
+    assert len(requests) == before + 10 and [(x['kind'], x['n']) for x in e] == [('network', 10), ('not_sent', 5)], e
+    # With several threads each runs its own chunk, so at most 10 + concurrency x threads - 1 are sent.
+    peak, before = 0, len(requests)
+    # Small row groups (a file database's option) let the four threads scan the table in parallel.
+    with tempfile.TemporaryDirectory() as tmp:
+        small = os.path.join(tmp, 'small.duckdb')
+        run(f"ATTACH '{small}' AS small (ROW_GROUP_SIZE 2048); CREATE TABLE small.t AS SELECT range AS i FROM range(20000); "
+            "SET threads=4; SET decisions_batch_size=1; SET decisions_concurrency=1; SELECT decision_prob('slow-missing 0.3 ' || i,'Q') FROM small.t", prefix=null)
+    assert peak > 1 and 10 <= len(requests) - before <= 10 + 1 * 4 - 1, (peak, len(requests) - before)
+    # too_large rows are not sent, so they do not count toward the cutoff.
+    before = len(requests)
+    rows = run(cut + f"SELECT i, decision_answers(CASE WHEN i < 11 THEN repeat('x',10000000) || i ELSE 'yes' END,'{two}') AS v FROM range(12) t(i) ORDER BY i; "
+               "SELECT kind, count(*)::INTEGER AS n FROM decision_errors() GROUP BY kind ORDER BY kind", prefix=null)
+    assert rows == [{'kind': 'too_large', 'n': 11}] and len(requests) == before + 1, rows
+    # Repeated decision_answers inputs share one request and one record.
+    e = errors(f"SELECT decision_answers('reject 3','{two}') FROM range(3)")
+    assert [(x['kind'], x['rows'], x['request_id']) for x in e] == [('rejected', 3, 'req_3')], e
+    # An invalid decision_answers question list is the row's own data: NULL and an invalid record.
+    unknown = json.dumps([{'type':'nope','name':'a','instructions':'Q'}])
+    for bad, text in [(unknown, 'Unknown question type'), ('[]', 'Questions must be a nonempty array')]:
+        q = f"SELECT q = '{two}' AS good, decision_answers('x', q) IS NULL AS v FROM (VALUES ('{two}'), ('{bad}')) t(q)"
+        assert sorted((r['good'], r['v']) for r in run(q, prefix=null)) == [(False, True), (True, False)], bad
+        e = errors(q)
+        assert [(x['kind'], x['question'], x['message'], x['rows']) for x in e] == [('invalid', bad, text, 1)], e
+        run(f"SELECT decision_answers('x','{bad}')", fail=text)  # 'fail' mode is unchanged
+    # So is a question list the provider's format cannot encode, checked before sending.
+    one = json.dumps([{'type':'predicate','name':'one','instructions':'Q'}])
+    q = f"SELECT q = '{one}' AS good, decision_answers('x', q) IS NULL AS v FROM (VALUES ('{one}'), ('{spaced}')) t(q)"
+    cf_null = clef_setup + "SET decisions_on_error='null';\n"
+    before = len(clef_requests)
+    assert sorted((r['good'], r['v']) for r in run(q, prefix=cf_null)) == [(False, True), (True, False)]
+    assert len(clef_requests) == before + 1
+    e = errors(q, prefix=cf_null)
+    assert [(x['kind'], x['question']) for x in e] == [('invalid', spaced)] and 'may use only letters' in e[0]['message'], e
+    d = dry(q, prefix=cf_null)
+    assert (d['calls'], d['rows_failing'], d['requests']) == (2, 1, 1), d
     # Dry run in 'null' mode counts rows that fail before sending; the caller's log is untouched.
     d = dry("SELECT decision_choice('row ' || i,'Q', CASE WHEN i = 1 THEN ['a','a'] ELSE ['a','b'] END) FROM range(3) t(i)", prefix=null)
     assert (d['calls'], d['rows_failing'], d['rows_sent'], d['duplicates_merged'], d['requests']) == (3, 1, 2, 0, 1), d

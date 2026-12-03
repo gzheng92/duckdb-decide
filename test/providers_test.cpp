@@ -37,6 +37,7 @@ int main(int argc, char **argv) {
     assert(decide::StatusKind(503, "") == decide::ErrorKind::Network);
     assert(decide::StatusKind(400, "") == decide::ErrorKind::Rejected);
     assert(decide::StatusKind(404, "") == decide::ErrorKind::Rejected);
+    assert(decide::StatusKind(402, "") == decide::ErrorKind::Rejected);
     assert(decide::StatusKind(422, "") == decide::ErrorKind::Rejected);
     assert(std::string(decide::KindName(decide::ErrorKind::BadAnswer)) == "bad_answer");
     assert(std::string(decide::KindName(decide::ErrorKind::NotSent)) == "not_sent");
