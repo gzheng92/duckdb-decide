@@ -394,8 +394,8 @@ seconds are optional. The result is one row:
 | `provider`, `model` | the provider and model a real run would use |
 | `calls` | rows whose arguments are all non-NULL |
 | `rows_sent` | records sent after merging duplicates within each chunk |
-| `rows_failing` | rows that would fail before sending, with their duplicates; 0 unless `decisions_on_error = 'null'` |
 | `duplicates_merged` | `calls - rows_failing - rows_sent` |
+| `rows_failing` | rows that would fail before sending, with their duplicates; 0 unless `decisions_on_error = 'null'` |
 | `requests` | HTTP requests a real run would send |
 | `mb_sent` | total size of the request bodies, in MiB |
 | `largest_request_mb` | size of the largest request body, in MiB |
@@ -452,8 +452,9 @@ SELECT kind, count(*) FROM decision_errors() GROUP BY kind;  -- data or network?
 
 Every NULL this mode produces has a record in `decision_errors()`. Failed rows
 are NULL, and the query finishes with every answer that succeeded. The failed
-rows are not retried; rerun them yourself. Any other value for the setting is an
-error. `decision_errors()` has one row per failed distinct input in a chunk:
+rows are not retried; rerun them yourself. The setting accepts only `'fail'` and
+`'null'`, in lower case; `SET` rejects any other value. `decision_errors()` has
+one row per failed distinct input in a chunk:
 
 | Column | Meaning |
 | --- | --- |
@@ -472,7 +473,7 @@ error. `decision_errors()` has one row per failed distinct input in a chunk:
 | `refusal` | data | the model refused that row (typed functions; `decision_answers` still returns refusals as JSON) |
 | `bad_answer` | provider | the response could not be used: an answer out of range, an unknown choice, a count, identity, or type mismatch, or malformed probabilities |
 | `rejected` | data or request | any other HTTP 4xx, such as 400, 413, or 422 |
-| `network` | network | a transport failure, or 408, 429 (not quota), or 5xx and 529 after the retries described above |
+| `network` | network | 429 (not quota), 503, or 529 after the retries described above; or, without a retry, 408, any other 5xx, or a transport failure such as the 30-second timeout |
 | `not_sent` | network or request | never sent, because the cutoff below had tripped |
 
 A failed request affects every row in it (`bad_answer`, `rejected`, `network`):
@@ -489,19 +490,22 @@ such as Ctrl-C and `max_execution_time`.
 `network`), the extension sends no more requests for the rest of the statement.
 Rows that needed one get NULL and a `not_sent` record whose message is
 `Not sent: 10 requests in a row failed; last failure: ` followed by the last
-failure's message. Requests already in flight finish, so with
-`decisions_concurrency` above 1 a few more than 10 can be sent. Any success
-resets the count; `invalid`, `too_large`, and `refusal` rows do not count. The
-count is shared across threads, so "in a row" means in the order requests
-finish. The number 10 is fixed. A provider outage, a wrong model (404), or a
+failure's message. Requests already in flight finish, and DuckDB runs chunks on
+several threads at once, so a few more than 10 can be sent even with
+`decisions_concurrency = 1`: at most about 10 + `decisions_concurrency` ×
+`threads` − 1. Any success resets the count; `invalid`, `too_large`, and
+`refusal` rows do not count. The count is shared across threads, so "in a row"
+means in the order requests finish. The number 10 is fixed. A provider outage, a wrong model (404), or a
 billing problem (402) ends in this cutoff instead of trying every row.
 
 The log belongs to your session. It holds the failures of the most recent
 statement that ran a decide function with `decisions_on_error = 'null'`, and the
 next such statement replaces it. Reading it does not clear it. It is empty in a
 new session and after a statement with no failures. A statement run in `'fail'`
-mode leaves it alone. `decision_errors()` cannot be read in the same statement
-that fills it; read it afterwards.
+mode leaves it alone. If a `'null'`-mode statement later stops on an error that
+ends the query, the records it made before stopping stay in the log.
+`decision_errors()` cannot be read in the same statement that fills it; read it
+afterwards.
 
 When the input is a struct or row, `input` is DuckDB's text form of that value,
 the same text the request carries, so you cannot always join back on the raw
