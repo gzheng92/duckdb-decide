@@ -73,12 +73,11 @@ Rules for picking the best threshold:
   the candidates are those ranges: [0, p1], (p1, p2], ..., and (pk, 1] when pk < 1. The last one
   predicts nothing positive.
 - The helper picks the range with the highest agreement.
-- Within a range, `best_threshold` is the point closest to 0.5 (`decision`'s default). When the
-  range lies wholly above 0.5, its excluded lower end means no point is closest, and the midpoint is
-  used. *(maintainer's correction after review of PR #25: (0.1, no) and (0.9, yes) must give 0.5, not
-  the observed 0.9, and the open case uses the midpoint, e.g. 0.7 for (0.6, 0.8])*
-- If several ranges tie on agreement, the one whose point is closest to 0.5 wins, then the lower
-  point. Probabilities are distinct by exact double equality. *(my call)*
+- `best_threshold` is the winning range's midpoint, which leaves the most room on both sides for
+  new scores. *(maintainer's correction after review of PR #25: (0.1, no) and (0.9, yes) must give
+  0.5, not the observed 0.9, and the midpoint is always used, never moved toward 0.5)*
+- If several ranges tie on agreement, the one whose midpoint is closest to 0.5 (`decision`'s
+  default) wins, then the lower midpoint. Probabilities are distinct by exact double equality. *(my call)*
 - `best_threshold` and `calibration` are computed even when a `threshold` is given, so a user can
   see how their own cutoff compares. *(my call)*
 - Agreement is the objective because the maintainer said both errors are about equally bad.

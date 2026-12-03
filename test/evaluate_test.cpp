@@ -74,7 +74,7 @@ int main() {
     {
         auto r = EvaluateBinary(b1_labels, b1_probs);
         Expect(r.n == 8 && r.positives == 4, "B1 counts");
-        ExpectNear(r.best_threshold, 0.5, "B1 best_threshold"); // best interval (0.4, 0.6] holds 0.5
+        ExpectNear(r.best_threshold, 0.5, "B1 best_threshold"); // midpoint of the best interval (0.4, 0.6]
         ExpectNear(r.threshold, 0.5, "B1 threshold");
         ExpectNear(r.agreement, 0.75, "B1 agreement");
         ExpectNear(r.kappa, 0.5, "B1 kappa");
@@ -93,7 +93,7 @@ int main() {
         ExpectCalibration(r, b1_bins, "B1@0.75");
     }
     {
-        // [0, 0.4] and (0.4, 0.6] both agree on 2/3; the second holds 0.5, so it wins the tie.
+        // [0, 0.4] and (0.4, 0.6] both agree on 2/3; midpoint 0.5 is closer to 0.5 than 0.2, so it wins.
         auto r = EvaluateBinary({1, 0, 1}, {0.4, 0.4, 0.6});
         ExpectNear(r.best_threshold, 0.5, "tie best_threshold");
         ExpectNear(r.agreement, 2.0 / 3, "tie agreement");
@@ -103,7 +103,7 @@ int main() {
     }
     {
         auto r = EvaluateBinary({1, 1, 1}, {0.2, 0.5, 0.9});
-        ExpectNear(r.best_threshold, 0.2, "Bone best_threshold");
+        ExpectNear(r.best_threshold, 0.1, "Bone best_threshold"); // midpoint of [0, 0.2]
         ExpectNear(r.agreement, 1.0, "Bone agreement");
         ExpectNull(r.kappa, "Bone kappa");
         ExpectNear(r.precision, 1.0, "Bone precision");
@@ -111,7 +111,7 @@ int main() {
     }
     {
         auto r = EvaluateBinary({1, 0, 1, 0, 1}, {0.3, 0.29999, 1.0, 0.0, 0.1});
-        ExpectNear(r.best_threshold, 0.3, "edges best_threshold");
+        ExpectNear(r.best_threshold, 0.299995, "edges best_threshold"); // midpoint of (0.29999, 0.3]
         ExpectNear(r.agreement, 0.8, "edges agreement");
         ExpectNear(r.kappa, 0.6153846153846154, "edges kappa");
         ExpectNear(r.precision, 1.0, "edges precision");
@@ -125,20 +125,19 @@ int main() {
                           "edges");
     }
     {
-        // Every cutoff in (0.1, 0.9] agrees fully; 0.5 is the point of that interval closest to 0.5,
-        // so a new 0.7 counts as yes, as it would with decision()'s default.
+        // Every cutoff in (0.1, 0.9] agrees fully; its midpoint 0.5 is used, not the observed 0.9,
+        // so a new 0.7 counts as yes.
         auto r = EvaluateBinary({0, 1}, {0.1, 0.9});
         ExpectNear(r.best_threshold, 0.5, "interval best_threshold");
         ExpectNear(r.agreement, 1.0, "interval agreement");
     }
     {
-        // The best interval (0.2, 0.4] lies below 0.5: its upper end, an observed score, is closest.
+        // The best interval (0.2, 0.4] lies below 0.5: its midpoint is used, not the end nearer 0.5.
         auto r = EvaluateBinary({0, 1, 1}, {0.2, 0.4, 0.45});
-        ExpectNear(r.best_threshold, 0.4, "below-0.5 best_threshold");
+        ExpectNear(r.best_threshold, 0.3, "below-0.5 best_threshold");
     }
     {
-        // The best interval (0.6, 0.8] lies above 0.5 and excludes 0.6, so no point in it is closest;
-        // its midpoint is used.
+        // The best interval (0.6, 0.8] lies above 0.5: its midpoint is used.
         auto r = EvaluateBinary({0, 1, 1}, {0.6, 0.8, 0.9});
         ExpectNear(r.best_threshold, 0.7, "above-0.5 best_threshold");
         ExpectNear(r.agreement, 1.0, "above-0.5 agreement");
@@ -152,14 +151,14 @@ int main() {
     {
         auto r = EvaluateBinary({0, 0}, {0.7, 0.8});
         ExpectNear(r.agreement, 1.0, "above-all agreement");
-        // Predicting nothing is best: the interval (0.8, 1] lies above 0.5, so its midpoint is used.
+        // Predicting nothing is best: the midpoint of (0.8, 1] is used.
         ExpectNear(r.best_threshold, 0.9, "above-all best_threshold");
     }
     {
-        // Candidates 0.2 (agreement 1/3), 0.9 (0), 1.0 (1/3); max_p == 1.0 so no predict-nothing candidate.
-        // 0.2 and 1.0 tie on agreement; 0.2 is closer to 0.5.
+        // Ranges [0, 0.2] (agreement 1/3), (0.2, 0.9] (0), (0.9, 1.0] (1/3); max_p == 1.0 so no
+        // predict-nothing range. The two 1/3 ranges tie; midpoint 0.1 is closer to 0.5 than 0.95.
         auto r = EvaluateBinary({0, 0, 1}, {1.0, 0.9, 0.2});
-        ExpectNear(r.best_threshold, 0.2, "max_p=1 best_threshold");
+        ExpectNear(r.best_threshold, 0.1, "max_p=1 best_threshold");
         ExpectNear(r.agreement, 1.0 / 3, "max_p=1 agreement");
         Expect(*r.best_threshold <= 1.0, "max_p=1 best_threshold <= 1");
     }
