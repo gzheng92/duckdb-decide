@@ -213,18 +213,28 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
             Json questions;
             if (MODE == Mode::Answers) questions = Json::parse(instructions);
             else {
-                Json labels = nullptr;
+                Json labels = nullptr, descriptions = nullptr;
                 if (MODE == Mode::Choice || MODE == Mode::Score || MODE == Mode::ChoiceDetail || MODE == Mode::ScoreDetail) {
                     labels = Json::array();
-                    auto list = args.data[2].GetValue(row);
-                    for (const auto &label : ListValue::GetChildren(list)) {
-                        if (label.IsNull()) throw std::runtime_error("NULL option is not allowed");
-                        labels.push_back(label.ToString());
+                    auto options = args.data[2].GetValue(row);
+                    if (args.data[2].GetType().id() == LogicalTypeId::MAP) {
+                        descriptions = Json::array();
+                        for (const auto &entry : MapValue::GetChildren(options)) {
+                            auto &kv = StructValue::GetChildren(entry);
+                            if (kv[0].IsNull()) throw std::runtime_error("NULL option is not allowed");
+                            labels.push_back(kv[0].ToString());
+                            descriptions.push_back(kv[1].IsNull() ? Json(nullptr) : Json(kv[1].ToString()));
+                        }
+                    } else {
+                        for (const auto &label : ListValue::GetChildren(options)) {
+                            if (label.IsNull()) throw std::runtime_error("NULL option is not allowed");
+                            labels.push_back(label.ToString());
+                        }
                     }
                 }
                 auto type = MODE == Mode::Choice || MODE == Mode::ChoiceDetail ? "choice"
                             : MODE == Mode::Score || MODE == Mode::ScoreDetail ? "score" : "predicate";
-                questions = Json::array({decide::Question(type, instructions, labels)});
+                questions = Json::array({decide::Question(type, instructions, labels, descriptions)});
             }
             double threshold = 0.5;
             if (MODE == Mode::Predicate && args.ColumnCount() == 3) {
@@ -382,13 +392,21 @@ static void LoadInternal(ExtensionLoader &loader) {
         loader.RegisterFunction(make(name, std::move(args), std::move(output), fun));
     };
     // A new decide function must also be listed in DecideFunctionNames() (dry_run.cpp).
+    // List and MAP(label, description) overloads; one set, plus an exact SQLNULL overload, so a bare NULL option argument can bind.
+    auto addOptions = [&](const char *name, LogicalType output, scalar_function_t fun) {
+        ScalarFunctionSet set(name);
+        set.AddFunction(make(name, {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR)}, output, fun));
+        set.AddFunction(make(name, {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR)}, output, fun));
+        set.AddFunction(make(name, {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::SQLNULL}, output, fun)); // exact match for a bare NULL; Execute returns NULL
+        loader.RegisterFunction(set);
+    };
     add("decision", {LogicalType::ANY, LogicalType::VARCHAR}, LogicalType::BOOLEAN, Execute<Mode::Predicate>);
     loader.AddFunctionOverload(make("decision", {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::DOUBLE}, LogicalType::BOOLEAN, Execute<Mode::Predicate>));
     add("decision_prob", {LogicalType::ANY, LogicalType::VARCHAR}, LogicalType::DOUBLE, Execute<Mode::Probability>);
-    add("decision_choice", {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR)}, LogicalType::VARCHAR, Execute<Mode::Choice>);
-    add("decision_score", {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR)}, LogicalType::DOUBLE, Execute<Mode::Score>);
-    add("decision_choice_detail", {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR)}, DetailType(true), Execute<Mode::ChoiceDetail>);
-    add("decision_score_detail", {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR)}, DetailType(false), Execute<Mode::ScoreDetail>);
+    addOptions("decision_choice", LogicalType::VARCHAR, Execute<Mode::Choice>);
+    addOptions("decision_score", LogicalType::DOUBLE, Execute<Mode::Score>);
+    addOptions("decision_choice_detail", DetailType(true), Execute<Mode::ChoiceDetail>);
+    addOptions("decision_score_detail", DetailType(false), Execute<Mode::ScoreDetail>);
     add("decision_answers", {LogicalType::ANY, LogicalType::VARCHAR}, LogicalType::VARCHAR, Execute<Mode::Answers>);
     loader.RegisterFunction(TableFunction("decision_providers", {}, ProvidersScan, ProvidersBind, ProvidersInit));
     RegisterDryRun(loader);

@@ -213,6 +213,28 @@ try:
     assert run("SELECT decision_prob('yes','Is it true?') AS v")[0]['v'] == .8
     assert run("SELECT decision_choice('yes','Route?', ['billing','other']) AS v")[0]['v'] == 'billing'
     assert run("SELECT decision_score('yes','Severity?', ['low','medium','high']) AS v")[0]['v'] == 1.25
+    assert run("SELECT decision_choice('yes','Route?', MAP {'billing':'Payments and refunds','other':NULL}) AS v")[0]['v'] == 'billing'
+    assert requests[-1]['questions'][0]['choices'] == [{'value':'billing','description':'Payments and refunds'},{'value':'other','description':'other'}]
+    assert run("SELECT decision_score('yes','Severity?', MAP {'low':'Cosmetic','mid':NULL,'high':'Blocks work'}) AS v")[0]['v'] == 1.25
+    assert requests[-1]['questions'][0]['levels'] == [{'label':'low','description':'Cosmetic'},{'label':'mid','description':'mid'},{'label':'high','description':'Blocks work'}]
+    d = run("SELECT r.choice, r.probabilities['a'] AS pa FROM (SELECT decision_choice_detail('yes','Q', MAP {'a':'A','b':'B'}) AS r)")[0]
+    assert d == {'choice': 'a', 'pa': .7}  # probabilities stay keyed by label
+    assert run("SELECT (decision_score_detail('yes','Q', MAP {'a':'A','b':'B','c':'C'})).score AS v")[0]['v'] == 1.25
+    run("SELECT decision_choice('yes','Route?', ['billing','other'])")
+    assert requests[-1]['questions'][0]['choices'] == [{'value':'billing','description':'billing'},{'value':'other','description':'other'}]
+    before = len(requests)
+    run("SET decisions_batch_size=1; SELECT decision_choice('yes','Q', CASE WHEN i=0 THEN MAP {'a':'X','b':'Y'} ELSE MAP {'a':'Z','b':'Y'} END) FROM range(2) t(i)")
+    assert len(requests) == before + 2
+    assert {r['questions'][0]['choices'][0]['description'] for r in requests[before:]} == {'X', 'Z'}
+    before = len(requests)
+    run("SELECT decision_choice('row ' || i,'Q', MAP {'a':'Alpha','b':'Beta'}) FROM range(4) t(i)")
+    assert len(requests) == before + 1
+    assert all(q['choices'][0]['description'] == 'Alpha' for q in requests[-1]['questions'])
+    run("SELECT decision_choice('x','Q', MAP {'a':'','b':'B'})", fail='Descriptions must be nonempty strings')
+    run("SELECT decision_choice('x','Q', MAP {'only':'One'})", fail='OpenAI Decisions needs at least 2 choices')
+    before = len(requests)
+    assert run("SELECT decision_choice('x','Q',NULL) AS v")[0]['v'] is None
+    assert len(requests) == before
     assert run("SELECT decision_prob(p,'Relevant?') AS v FROM (SELECT 'patent' AS title) p")[0]['v'] == .8
     assert 'title' in requests[-1]['input']
     before = len(requests)
@@ -379,6 +401,13 @@ try:
     assert cf("SELECT decision_choice('yes','Route?', ['billing','other']) AS v")[0]['v'] == 'billing'
     assert cf("SELECT decision_score('yes','Severity?', ['low','medium','high']) AS v")[0]['v'] == 1.25
     assert clef_requests[-1]['questions']['decision']['criteria'] == ['low', 'medium', 'high']
+    cf("SELECT decision_choice('yes','Q', MAP {'a':'Alpha','b':NULL})")
+    assert clef_requests[-1]['questions']['decision']['criteria'] == {'a': 'Alpha', 'b': 'b'}
+    cf("SELECT decision_score('yes','Q', MAP {'low':'Cosmetic','mid':'Workaround','high':'Blocked'})")
+    assert clef_requests[-1]['questions']['decision']['criteria'] == ['Cosmetic', 'Workaround', 'Blocked']
+    before = len(clef_requests)
+    cf("SELECT decision_choice('x','Q', MAP {'a':'A'})", fail='Cloudflare Clef needs at least 2 choices')
+    assert len(clef_requests) == before
     before = len(clef_requests)
     rows = cf("SELECT decision_prob('row ' || i,'Q') AS v FROM range(150) t(i)")
     assert [r['v'] for r in rows] == [.9 if i % 2 == 0 else .1 for i in range(150)]
