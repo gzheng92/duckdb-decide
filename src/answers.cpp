@@ -21,15 +21,66 @@ void CheckAnswerNames(const Json &questions) {
 static LogicalType PlainType(const Json &question) {
     return question["type"] == "choice" ? LogicalType::VARCHAR : LogicalType::DOUBLE;
 }
-LogicalType AnswersType(const Json &questions, bool detail) {
-    if (detail) throw NotImplementedException("decision_answers_detail");
+static LogicalType MapType() { return LogicalType::MAP(LogicalType::VARCHAR, LogicalType::DOUBLE); }
+// A question's field in decision_answers_detail: the answer, its confidence and probabilities, and whether it was refused.
+static LogicalType DetailFieldType(const Json &question) {
     child_list_t<LogicalType> fields;
+    if (question["type"] == "predicate") fields.emplace_back(Identifier("probability"), LogicalType::DOUBLE);
+    else {
+        bool choice = question["type"] == "choice";
+        fields.emplace_back(Identifier(choice ? "choice" : "score"), PlainType(question));
+        fields.emplace_back(Identifier("confidence"), LogicalType::DOUBLE);
+        fields.emplace_back(Identifier("probabilities"), MapType());
+    }
+    fields.emplace_back(Identifier("refused"), LogicalType::BOOLEAN);
+    return LogicalType::STRUCT(std::move(fields));
+}
+void CheckAnswersDetail(const Json &answers, const Json &questions) {
+    for (size_t i = 0; i < answers.size(); ++i) {
+        if (answers[i]["type"] == "refusal" || questions[i]["type"] == "predicate") continue;
+        DetailExtras(questions[i]["type"] == "choice", questions[i], answers[i]);
+    }
+}
+LogicalType AnswersType(const Json &questions, bool detail) {
+    child_list_t<LogicalType> fields;
+    if (detail) {
+        for (const auto &q : questions) fields.emplace_back(Identifier(q["name"].get<string>()), DetailFieldType(q));
+        fields.emplace_back(Identifier("_model"), LogicalType::VARCHAR);
+        return LogicalType::STRUCT(std::move(fields));
+    }
     for (const auto &q : questions) fields.emplace_back(Identifier(q["name"].get<string>()), PlainType(q));
     fields.emplace_back(Identifier("_refused"), LogicalType::LIST(LogicalType::VARCHAR));
     return LogicalType::STRUCT(std::move(fields));
 }
+// A refused question's field: refused = true and every other field NULL.
+static Value DetailFieldValue(const Json &q, const Json &a) {
+    bool refusal = a["type"] == "refusal";
+    child_list_t<Value> fields;
+    if (q["type"] == "predicate") {
+        fields.emplace_back(Identifier("probability"), refusal ? Value(LogicalType::DOUBLE) : Value::DOUBLE(a["probability"].get<double>()));
+    } else {
+        bool choice = q["type"] == "choice";
+        Value answer(PlainType(q)), confidence(LogicalType::DOUBLE), probabilities(MapType());
+        if (!refusal) {
+            answer = choice ? Value(a["choice"].get<string>()) : Value::DOUBLE(a["score"].get<double>());
+            auto extras = DetailExtras(choice, q, a);
+            confidence = std::move(extras.first);
+            probabilities = std::move(extras.second);
+        }
+        fields.emplace_back(Identifier(choice ? "choice" : "score"), std::move(answer));
+        fields.emplace_back(Identifier("confidence"), std::move(confidence));
+        fields.emplace_back(Identifier("probabilities"), std::move(probabilities));
+    }
+    fields.emplace_back(Identifier("refused"), Value::BOOLEAN(refusal));
+    return Value::STRUCT(std::move(fields));
+}
 Value AnswersValue(const Json &questions, const Json &answers, const string &model, bool detail) {
-    if (detail) throw NotImplementedException("decision_answers_detail");
+    if (detail) {
+        child_list_t<Value> fields;
+        for (size_t i = 0; i < questions.size(); ++i) fields.emplace_back(Identifier(questions[i]["name"].get<string>()), DetailFieldValue(questions[i], answers[i]));
+        fields.emplace_back(Identifier("_model"), Value(model));
+        return Value::STRUCT(std::move(fields));
+    }
     child_list_t<Value> fields;
     vector<Value> refused;
     for (size_t i = 0; i < questions.size(); ++i) {
@@ -60,7 +111,8 @@ unique_ptr<FunctionData> BindAnswers(BindScalarFunctionInput &input) {
         questions = Json::parse(text);
         decide::CheckQuestions(questions);
         CheckAnswerNames(questions);
-        // Only the provider and model: bind needs no key or endpoint.
+        // Only the provider and model: bind needs no key or endpoint. These check the provider active
+        // at bind; Evaluate re-checks at send time if the provider changed before EXECUTE.
         auto config = Configuration(input.GetClientContext(), true);
         decide::CheckLimits(config.Spec(), questions);
         config.provider->wire->Encode(config.Model(), string(), questions); // the provider's name rules

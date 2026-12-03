@@ -33,7 +33,7 @@ and run `UPDATE EXTENSIONS (decide);` to pick up the latest community build.
 DuckDB loads an extension only into the DuckDB version it was built for. Only
 DuckDB **2.0.x** (LTS) is supported, on the
 [`v2.x`](https://github.com/gzheng92/duckdb-decide/tree/v2.x) branch with extension
-releases `v0.2.*`.
+releases `v0.2.*` and `v0.3.*`.
 
 DuckDB versions before 2.0 are no longer supported. The last release for DuckDB
 1.5.x is [`v0.1.1`](https://github.com/gzheng92/duckdb-decide/releases/tag/v0.1.1);
@@ -249,6 +249,7 @@ small C++ class registered in `WireFormats()` in `src/include/providers.hpp`.
 | `decision_choice_detail(input, question, labels \| MAP(label, description))` | STRUCT(choice, confidence, probabilities, model) |
 | `decision_score_detail(input, question, ordered_labels \| MAP(label, description))` | STRUCT(score, confidence, probabilities, model) |
 | `decision_answers(input, questions_json)` | STRUCT with one field per question, then `_refused`; see [Several questions at once](#several-questions-at-once) |
+| `decision_answers_detail(input, questions_json)` | STRUCT with one STRUCT per question (answer, confidence, probabilities, `refused`), then `_model`; see [Several questions at once](#several-questions-at-once) |
 | `decision_errors()` | Table of the rows that failed in the last statement run with `decisions_on_error = 'null'`; see [When some rows fail](#when-some-rows-fail) |
 | `decision_dry_run(query[, price_per_million_tokens := ..., seconds_per_request := ...])` | Table with one row: what `query` would send; see [Dry run](#dry-run) |
 | `decision_eval_binary(label, prob[, threshold])` | STRUCT(n, positives, best_threshold, threshold, agreement, kappa, precision, recall, calibration); `prob` may be a BOOLEAN |
@@ -338,6 +339,36 @@ shape, the active provider's limits and name rules, and its names. Every
 question needs a `name`, names must be unique ignoring case (`Route` and `route`
 clash, since DuckDB field names ignore case), and `_refused` and `_model` are
 reserved. Quote names that are not plain identifiers: `r."has space"`.
+
+`decision_answers_detail` takes the same arguments and returns, for each
+question, a STRUCT with the answer plus what the provider reports about it, then
+a last `_model` field (VARCHAR) with the model that answered:
+
+| Question type | Field type |
+| --- | --- |
+| `predicate` | STRUCT(probability DOUBLE, refused BOOLEAN) |
+| `choice` | STRUCT(choice VARCHAR, confidence DOUBLE, probabilities MAP(VARCHAR, DOUBLE), refused BOOLEAN) |
+| `score` | STRUCT(score DOUBLE, confidence DOUBLE, probabilities MAP(VARCHAR, DOUBLE), refused BOOLEAN) |
+
+`confidence` and `probabilities` mean what they do in `decision_choice_detail`
+and `decision_score_detail`, and are NULL when the provider omits them; a
+distribution that is present but invalid fails the request as a `bad_answer`. A
+refused question has `refused = true` and every other field NULL; answered
+questions have `refused = false`. There is no `_refused` list. Store the whole
+result to keep the probabilities for later threshold work:
+
+```sql
+CREATE TABLE t AS
+SELECT id, decision_answers_detail(body, '[
+  {"type":"predicate","name":"damaged","instructions":"Does this report damage?"},
+  {"type":"choice","name":"route","instructions":"Which team?","choices":[
+    {"value":"support"},{"value":"billing"}]}
+]') AS d
+FROM tickets;
+-- d is {'damaged': {'probability': 0.92, 'refused': false},
+--       'route': {'choice': 'support', 'confidence': 0.6, 'probabilities': {'support': 0.7, 'billing': 0.3}, 'refused': false},
+--       '_model': 'gpt-6-luna-2026-10-01'}
+```
 
 Upgrading from 0.2: `decision_answers` returned the answers as JSON text. Read
 fields instead, or use `to_json(decision_answers(...))` for JSON:

@@ -819,9 +819,31 @@ CREATE SECRET only_jev (TYPE decisions, API_KEY 'jev-key', SCOPE 'decisions://je
     # Dry run (Review Focus 5)
     dry(f"SELECT decision_answers('x', q) FROM (VALUES ('{two}')) t(q)", fail='needs a constant question list')
     assert dry(f"SELECT decision_answers('row ' || i,'{two}') FROM range(5) t(i)")['calls'] == 5
+    # decision_answers_detail: per-question STRUCTs, then _model
+    d = run(f"SELECT decision_answers_detail('x','{mixed}') AS v")[0]['v']
+    assert d['damaged'] == {'probability': 0.8, 'refused': False}, d
+    assert d['route'] == {'choice': 'support', 'confidence': 0.6, 'probabilities': {'support': 0.7, 'billing': 0.3}, 'refused': False}, d
+    assert d['urgency']['score'] == 1.25 and d['urgency']['refused'] is False and list(d['urgency']['probabilities']) == ['low', 'mid', 'high'], d
+    assert d['_model'] == 'gpt-6-luna-2026-10-01', d
+    t = run(f"SELECT typeof(decision_answers_detail('x','{mixed}')) AS t")[0]['t']
+    assert t.startswith('STRUCT(damaged STRUCT(probability DOUBLE, refused BOOLEAN), route STRUCT(choice VARCHAR, confidence DOUBLE, probabilities MAP(VARCHAR, DOUBLE), refused BOOLEAN)') and t.endswith('_model VARCHAR)'), t
+    d = run(f"SELECT decision_answers_detail('refuse','{mixed}') AS v")[0]['v']
+    assert d['route'] == {'choice': None, 'confidence': None, 'probabilities': None, 'refused': True}, d
+    run(f"SELECT decision_answers_detail('x', q) FROM (VALUES ('{mixed}')) t(q)", fail='decision_answers_detail needs a constant question list')
+    # An invalid distribution is a bad answer for the request
+    e = errors(f"SELECT decision_answers_detail('bad-sum','{mixed}')")
+    assert e[0]['function'] == 'decision_answers_detail' and e[0]['kind'] == 'bad_answer' and e[0]['request_id'] == 'req_badsum', e
+    assert dry(f"SELECT decision_answers_detail('row ' || i,'{two}') FROM range(5) t(i)")['calls'] == 5
     # 'null' mode: a failed request gives a NULL STRUCT and one record
     rows = run(f"SELECT decision_answers('reject 2','{two}') IS NULL AS z", prefix=null)
     assert rows[0]['z'] is True
+    for fn in ('decision_answers', 'decision_answers_detail'):
+        e = errors(f"SELECT {fn}('reject 2','{two}') IS NULL AS z")
+        assert len(e) == 1 and e[0]['function'] == fn and e[0]['question'] == two, e
+    assert run(f"SELECT decision_answers_detail('reject 2','{two}') IS NULL AS z", prefix=null)[0]['z'] is True
+    # Bind needs no key and no external access
+    assert dry(f"SELECT decision_answers('row ' || i,'{two}') FROM range(5) t(i)", prefix=bare)['calls'] == 5
+    run(f"SET enable_external_access=false; PREPARE p AS SELECT decision_answers('x', '{two}'); SELECT 1 AS ok")
     # Dry run in 'null' mode counts rows that fail before sending; the caller's log is untouched.
     d = dry("SELECT decision_choice('row ' || i,'Q', CASE WHEN i = 1 THEN ['a','a'] ELSE ['a','b'] END) FROM range(3) t(i)", prefix=null)
     assert (d['calls'], d['rows_failing'], d['rows_sent'], d['duplicates_merged'], d['requests']) == (3, 1, 2, 0, 1), d

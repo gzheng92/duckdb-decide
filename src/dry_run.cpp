@@ -54,7 +54,7 @@ static vector<Value> Row(bool exact, const decide::Config &config, const DryRunT
 // The scalar functions that would send requests.
 const vector<string> &DecideFunctionNames() {
     static const vector<string> names{"decision", "decision_prob", "decision_choice", "decision_score",
-                                      "decision_choice_detail", "decision_score_detail", "decision_answers"};
+                                      "decision_choice_detail", "decision_score_detail", "decision_answers", "decision_answers_detail"};
     return names;
 }
 static bool IsDecide(const Expression &expr) {
