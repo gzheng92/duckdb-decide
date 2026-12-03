@@ -8,6 +8,7 @@
 #include <curl/curl.h>
 #include <cmath>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -343,7 +344,10 @@ inline Json Evaluate(const Config &c, const std::string &input, const Json &ques
         try {
             decoded = c.provider->wire->Decode(response, questions);
             answers = Answers(decoded, questions);
-        } catch (const std::runtime_error &e) {
+        } catch (const CancelledError &) { throw;
+        } catch (const DecisionError &) { throw;
+        } catch (const std::bad_alloc &) { throw;
+        } catch (const std::exception &e) { // includes JSON library errors from a malformed answer
             throw DecisionError(ErrorKind::BadAnswer, e.what(), received.request_id);
         }
         if (served_model) {

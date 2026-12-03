@@ -156,9 +156,12 @@ struct Request {
     const string *input;
     const Json *questions;
 };
-// Sends a chunk's requests, up to decisions_concurrency at a time, and returns the answers in
-// request order. The first failure, or an interrupt, stops new requests and aborts the ones in
-// flight; that first error is the one reported.
+// One request's result: its answers and the model that gave them, or the error it failed with.
+struct Outcome {
+    Json answers;
+    string model;
+    std::shared_ptr<decide::DecisionError> error;
+};
 static uint64_t Concurrency(ClientContext &context) {
     Value setting;
     context.TryGetCurrentSetting("decisions_concurrency", setting);
@@ -166,26 +169,44 @@ static uint64_t Concurrency(ClientContext &context) {
     if (limit < 1 || limit > 32) throw std::runtime_error("decisions_concurrency must be between 1 and 32");
     return limit;
 }
-static vector<Json> EvaluateAll(ClientContext &context, const decide::Config &config, const vector<Request> &requests,
-                                vector<string> *models = nullptr) {
+// Sends a chunk's requests, up to decisions_concurrency at a time, and returns their outcomes in
+// request order. With log == nullptr ('fail' mode) the first failure, or an interrupt, stops new
+// requests and aborts the ones in flight; that first error is the one reported. With a log
+// ('null' mode) a non-fatal DecisionError becomes that request's outcome and the others go on,
+// until the log's cutoff stops sending; a fatal error, an interrupt, or any other exception still
+// stops everything and is reported.
+static vector<Outcome> EvaluateAll(ClientContext &context, const decide::Config &config, const vector<Request> &requests, ErrorLog *log) {
     auto limit = Concurrency(context);
     decide::InitHttp();
-    vector<Json> answers(requests.size());
-    if (models) models->assign(requests.size(), string());
+    vector<Outcome> outcomes(requests.size());
     std::atomic<bool> failed(false);
     std::atomic<idx_t> next(0);
     std::exception_ptr error;
     std::mutex error_lock;
     decide::Cancelled cancelled = [&]() { return failed.load() || context.IsInterrupted(); };
+    // Called from a handler: records the error being handled, then stops the other requests.
+    auto stop = [&]() {
+        std::lock_guard<std::mutex> guard(error_lock);
+        if (!error) error = std::current_exception(); // record before signalling the others
+        failed = true;
+    };
     auto work = [&]() {
         for (idx_t i; !cancelled() && (i = next++) < requests.size();) {
+            auto &outcome = outcomes[i];
+            if (log && log->CutoffReached()) {
+                outcome.error = std::make_shared<decide::DecisionError>(decide::ErrorKind::NotSent,
+                    "Not sent: " + std::to_string(ErrorLog::CUTOFF) + " requests in a row failed; last failure: " + log->LastFailure());
+                continue;
+            }
             try {
-                answers[i] = decide::Evaluate(config, *requests[i].input, *requests[i].questions, cancelled, models ? &(*models)[i] : nullptr);
+                outcome.answers = decide::Evaluate(config, *requests[i].input, *requests[i].questions, cancelled, &outcome.model);
+                if (log) log->RequestSucceeded();
+            } catch (const decide::DecisionError &e) {
+                if (!log || e.kind == decide::ErrorKind::Fatal) return stop();
+                outcome.error = std::make_shared<decide::DecisionError>(e);
+                log->RequestFailed(e.what());
             } catch (...) {
-                std::lock_guard<std::mutex> guard(error_lock);
-                if (!error) error = std::current_exception(); // record before signalling the others
-                failed = true;
-                return;
+                return stop();
             }
         }
     };
@@ -203,7 +224,7 @@ static vector<Json> EvaluateAll(ClientContext &context, const decide::Config &co
     }
     if (context.IsInterrupted()) throw InterruptException();
     if (error) std::rethrow_exception(error);
-    return answers;
+    return outcomes;
 }
 static const char *FunctionName(Mode mode) {
     switch (mode) {
@@ -230,7 +251,9 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
         auto dry = state.GetContext().registered_state->Get<DryRunState>(DryRunState::KEY);
         // With decisions_on_error = 'null', a row that fails becomes NULL and is recorded in log.
         auto keep = KeepGoing(state.GetContext());
-        ErrorLog *log = nullptr;
+        // Every 'null'-mode chunk starts the log, so the statement replaces it even when all its rows are NULL.
+        ErrorLog *log = keep ? &GetErrorLog(state.GetContext()) : nullptr;
+        if (log) log->Start();
         auto function = FunctionName(MODE);
         // Rows that failed their own checks, by (input, question, message); recorded once per key.
         std::map<std::tuple<string, string, string>, vector<idx_t>> invalid;
@@ -251,7 +274,6 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
             bool missing = false;
             for (idx_t col = 0; col < args.ColumnCount(); ++col) if (args.data[col].GetValue(row).IsNull()) missing = true;
             if (missing) { result.SetValue(row, Value()); continue; }
-            if (keep && !log) { log = &GetErrorLog(state.GetContext()); log->Start(); }
             auto input = args.data[0].GetValue(row).ToString();
             auto instructions = args.data[1].GetValue(row).ToString();
             try {
@@ -288,6 +310,7 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
                 }
                 pending.push_back({row, input, std::move(questions), threshold, {}, instructions});
             } catch (const Exception &) { throw;
+            } catch (const std::bad_alloc &) { throw;
             } catch (const std::exception &e) {
                 if (!keep) throw;
                 invalid[std::make_tuple(input, instructions, string(e.what()))].push_back(row);
@@ -312,6 +335,7 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
                     decide::CheckLimits(config.Spec(), row.questions);
                     valid.push_back(std::move(row));
                 } catch (const Exception &) { throw;
+                } catch (const std::bad_alloc &) { throw;
                 } catch (const std::exception &e) { invalid[std::make_tuple(row.input, row.question, string(e.what()))].push_back(row.row); }
             }
             pending = std::move(valid);
@@ -334,8 +358,12 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
                 for (const auto &r : requests) bytes.push_back(config.provider->wire->Encode(config.Model(), *r.input, *r.questions).dump().size());
                 return count(requests.size(), bytes);
             }
-            auto answers = EvaluateAll(state.GetContext(), config, requests);
-            for (idx_t i = 0; i < pending.size(); ++i) result.SetValue(pending[i].row, Value(answers[slot[i]].dump()));
+            auto outcomes = EvaluateAll(state.GetContext(), config, requests, log);
+            for (idx_t i = 0; i < pending.size(); ++i) {
+                const auto &outcome = outcomes[slot[i]];
+                if (outcome.error) Fail(*log, result, function, pending[i], *outcome.error);
+                else result.SetValue(pending[i].row, Value(outcome.answers.dump()));
+            }
             return;
         }
         Value setting;
@@ -372,11 +400,15 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
         }
         vector<Request> requests;
         for (const auto &batch : batches) requests.push_back({&batch.input, &batch.questions});
-        vector<string> models;
-        auto responses = EvaluateAll(state.GetContext(), config, requests, &models);
+        auto outcomes = EvaluateAll(state.GetContext(), config, requests, log);
         for (idx_t b = 0; b < batches.size(); ++b) {
             const auto &batch = batches[b];
-            const auto &answers = responses[b];
+            const auto &outcome = outcomes[b];
+            if (outcome.error) { // the request failed: every row in it, and each row's copies
+                for (const auto *row : batch.rows) Fail(*log, result, function, *row, *outcome.error);
+                continue;
+            }
+            const auto &answers = outcome.answers;
             for (idx_t i = 0; i < batch.rows.size(); ++i) {
                 const auto &answer = answers[i];
                 if (answer["type"] == "refusal") {
@@ -391,7 +423,7 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
                     if (MODE == Mode::Choice) result.SetValue(row.row, Value(answer["choice"].get<string>()));
                     if (MODE == Mode::Score) result.SetValue(row.row, Value(answer["score"].get<double>()));
                     if (MODE == Mode::ChoiceDetail || MODE == Mode::ScoreDetail)
-                        result.SetValue(row.row, DetailValue(MODE == Mode::ChoiceDetail, row.questions[0], answer, models[b]));
+                        result.SetValue(row.row, DetailValue(MODE == Mode::ChoiceDetail, row.questions[0], answer, outcome.model));
                 };
                 assign(*batch.rows[i]);
                 for (const auto *copy : batch.rows[i]->copies) assign(*copy);

@@ -116,6 +116,11 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps({'error': {'message': 'You exceeded your current quota', 'type': 'insufficient_quota', 'code': 'insufficient_quota'}}).encode()); return
         if text == 'busy':
             self.send_response(529); self.end_headers(); return
+        if text.startswith('reject '):  # 'reject <id>': a 422 carrying request id req_<id>
+            self.send_response(422); self.send_header('x-request-id', 'req_' + text[len('reject '):]); self.end_headers()
+            self.wfile.write(json.dumps({'error': {'message': 'bad request'}}).encode()); return
+        if text.strip() == 'not-found':  # trailing spaces keep inputs distinct
+            self.send_response(404); self.end_headers(); return
         if text == 'invalid-question':
             self.send_response(422); self.send_header('x-request-id', 'req_abc123'); self.end_headers()
             self.wfile.write(json.dumps({'error': {'message': 'questions[0].choices: bad\nvalue for mock-key'}}).encode()); return
@@ -696,6 +701,43 @@ CREATE SECRET only_jev (TYPE decisions, API_KEY 'jev-key', SCOPE 'decisions://je
     assert run(log, prefix=null)[0]['n'] == 0
     assert run(f"SELECT decision_prob('refuse','Q'); SELECT 1; {log}", prefix=null)[0]['n'] == 1
     run("SET decisions_on_error='skip'; SELECT decision_prob('x','Q')", fail="decisions_on_error must be 'fail' or 'null'")
+    # A 'null'-mode statement whose rows are all NULL still replaces the log.
+    assert run(f"SELECT decision_prob('refuse','Q'); SELECT decision_prob(x,'Q') FROM (VALUES (NULL::VARCHAR)) t(x); {log}", prefix=null)[0]['n'] == 0
+    # One bad answer fails its whole batch; other batches keep their answers.
+    q = "SELECT i, decision_prob(CASE WHEN i = 7 THEN 'invalid' ELSE 'row ' || i END,'Q') AS v FROM range(45) t(i) ORDER BY i"
+    rows = run(q, prefix=null)
+    assert [r['v'] is None for r in rows] == [i < 20 for i in range(45)] and rows[20]['v'] == .9
+    e = errors(q.replace(' ORDER BY i', ''))
+    assert len(e) == 20 and {x['kind'] for x in e} == {'bad_answer'} and all('out of range' in x['message'] for x in e)
+    # rejected carries the request id; network after retries; a failure does not cancel siblings.
+    e = errors("SET decisions_batch_size=1; SELECT decision_prob(x,'Q') FROM (VALUES ('reject 1'), ('slow-down')) t(x)")
+    assert [(x['kind'], x['request_id']) for x in e] == [('rejected', 'req_1'), ('network', None)], e
+    before = len(requests)
+    rows = run("SET decisions_batch_size=1; SET decisions_concurrency=2; SELECT decision_prob(x,'Q') AS v FROM (VALUES ('reject 1'), ('sleep 0.5 a'), ('sleep 0.5 b')) t(x)", prefix=null)
+    assert len(requests) == before + 3 and sorted(r['v'] for r in rows if r['v'] is not None) == [.8, .8]
+    # decision_answers: NULL plus a record holding the question list.
+    e = errors(f"SELECT decision_answers('reject 2','{two}')")
+    assert e[0]['function'] == 'decision_answers' and e[0]['question'] == two and e[0]['kind'] == 'rejected'
+    # Still fatal in 'null' mode.
+    run("SET decisions_batch_size=1; SELECT decision_prob(x,'Q') FROM (VALUES ('yes'), ('unauthorized')) t(x)", prefix=null, fail='HTTP 401')
+    run("SELECT decision_prob('no-quota','Q')", prefix=null, fail='exceeded your current quota')
+    run("SET decisions_provider='nope'; SELECT decision_prob('x','Q')", prefix=null, fail='Unknown decisions_provider')
+    # The cutoff: exactly 10 sent at concurrency 1; earlier answers kept; the rest not_sent.
+    cut = "SET decisions_batch_size=1; SET decisions_concurrency=1; "
+    before = len(requests)
+    rows = run(cut + "SELECT i, decision_prob(CASE WHEN i = 0 THEN 'yes' ELSE 'reject ' || i END,'Q') AS v FROM range(16) t(i) ORDER BY i", prefix=null)
+    assert len(requests) == before + 11 and rows[0]['v'] == .8 and all(r['v'] is None for r in rows[1:])
+    e = errors(cut + "SELECT decision_prob(CASE WHEN i = 0 THEN 'yes' ELSE 'reject ' || i END,'Q') FROM range(16) t(i)")
+    assert sorted(x['kind'] for x in e) == ['not_sent'] * 5 + ['rejected'] * 10
+    assert all(x['message'].startswith('Not sent: 10 requests in a row failed; last failure: OpenAI Decisions HTTP 422') for x in e if x['kind'] == 'not_sent')
+    # A success resets the count.
+    before = len(requests)
+    run(cut + "SELECT decision_prob(CASE WHEN i = 9 THEN 'yes' ELSE 'reject ' || i END,'Q') FROM range(19) t(i)", prefix=null)
+    assert len(requests) == before + 19
+    # 404 for every request trips it too; at default concurrency at most 13 are sent.
+    before = len(requests)
+    run("SET decisions_batch_size=1; SELECT decision_prob('not-found' || repeat(' ', i),'Q') FROM range(40) t(i)", prefix=null)
+    assert 10 <= len(requests) - before <= 13
     run("SELECT decision_prob('refuse','Q')", fail='refused')  # 'fail' stays the default
     print('Passed SQL/HTTP integration checks, including batching, NULL mapping, chunk boundaries, payload splitting, and failures; no live API requests.')
 finally:
