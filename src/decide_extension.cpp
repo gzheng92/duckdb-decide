@@ -8,6 +8,7 @@
 #include "duckdb/function/table_function.hpp"
 #include "client.hpp"
 #include "dry_run.hpp"
+#include "error_log.hpp"
 #include "provider_specs.hpp" // generated from providers/*.json at configure time
 #include <atomic>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <tuple>
 namespace duckdb {
 using decide::Json;
 // Built once from the provider files compiled into the extension; they are checked at load time.
@@ -102,6 +104,7 @@ struct PendingRow {
     Json questions;
     double threshold;
     vector<PendingRow *> copies; // later rows in the chunk with the same input and question
+    string question;             // the instructions as given, for decision_errors()
 };
 struct PendingBatch {
     vector<PendingRow *> rows;
@@ -110,8 +113,10 @@ struct PendingBatch {
     size_t bytes; // encoded request body
 };
 // Split large batches before issuing any requests. A singleton keeps the original
-// input and question, so batch_size=1 is a direct comparison baseline.
-static void PlanBatch(const decide::Config &config, const vector<PendingRow *> &rows, vector<PendingBatch> &batches) {
+// input and question, so batch_size=1 is a direct comparison baseline. A single row over the limit
+// goes to oversized when given, else it is an error.
+static void PlanBatch(const decide::Config &config, const vector<PendingRow *> &rows, vector<PendingBatch> &batches,
+                      vector<PendingRow *> *oversized = nullptr) {
     PendingBatch batch;
     batch.rows = rows;
     if (rows.size() == 1) {
@@ -135,10 +140,14 @@ static void PlanBatch(const decide::Config &config, const vector<PendingRow *> &
     auto bytes = config.provider->wire->Encode(config.Model(), batch.input, batch.questions).dump().size();
     batch.bytes = bytes;
     if (bytes > config.MaxBytes()) {
-        if (rows.size() == 1) throw std::runtime_error("Request exceeds " + config.LimitText());
+        if (rows.size() == 1) {
+            if (!oversized) throw std::runtime_error("Request exceeds " + config.LimitText());
+            oversized->push_back(rows[0]);
+            return;
+        }
         auto middle = rows.begin() + rows.size() / 2;
-        PlanBatch(config, vector<PendingRow *>(rows.begin(), middle), batches);
-        PlanBatch(config, vector<PendingRow *>(middle, rows.end()), batches);
+        PlanBatch(config, vector<PendingRow *>(rows.begin(), middle), batches, oversized);
+        PlanBatch(config, vector<PendingRow *>(middle, rows.end()), batches, oversized);
         return;
     }
     batches.push_back(std::move(batch));
@@ -196,11 +205,45 @@ static vector<Json> EvaluateAll(ClientContext &context, const decide::Config &co
     if (error) std::rethrow_exception(error);
     return answers;
 }
+static const char *FunctionName(Mode mode) {
+    switch (mode) {
+    case Mode::Predicate: return "decision";
+    case Mode::Probability: return "decision_prob";
+    case Mode::Choice: return "decision_choice";
+    case Mode::Score: return "decision_score";
+    case Mode::Answers: return "decision_answers";
+    case Mode::ChoiceDetail: return "decision_choice_detail";
+    case Mode::ScoreDetail: return "decision_score_detail";
+    }
+    return "";
+}
+// decisions_on_error = 'null': the row and its copies are NULL, and one record says why.
+static void Fail(ErrorLog &log, Vector &result, const char *function, const PendingRow &row, const decide::DecisionError &e) {
+    result.SetValue(row.row, Value());
+    for (const auto *copy : row.copies) result.SetValue(copy->row, Value());
+    log.Add({function, row.question, row.input, decide::KindName(e.kind), e.what(), e.request_id, 1 + row.copies.size()});
+}
 template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state, Vector &result) {
     result.SetVectorType(VectorType::FLAT_VECTOR);
     try {
         // Set only on decision_dry_run's internal connection: plan as usual, then count instead of sending.
         auto dry = state.GetContext().registered_state->Get<DryRunState>(DryRunState::KEY);
+        // With decisions_on_error = 'null', a row that fails becomes NULL and is recorded in log.
+        auto keep = KeepGoing(state.GetContext());
+        ErrorLog *log = nullptr;
+        auto function = FunctionName(MODE);
+        // Rows that failed their own checks, by (input, question, message); recorded once per key.
+        std::map<std::tuple<string, string, string>, vector<idx_t>> invalid;
+        auto record_invalid = [&]() {
+            for (const auto &entry : invalid) {
+                const auto &rows = entry.second;
+                vector<PendingRow> copies(rows.size() - 1);
+                PendingRow first{rows[0], std::get<0>(entry.first), Json(), 0, {}, std::get<1>(entry.first)};
+                for (idx_t i = 1; i < rows.size(); ++i) { copies[i - 1].row = rows[i]; first.copies.push_back(&copies[i - 1]); }
+                Fail(*log, result, function, first, decide::DecisionError(decide::ErrorKind::Invalid, std::get<2>(entry.first)));
+            }
+            invalid.clear();
+        };
         vector<PendingRow> pending;
         pending.reserve(args.size());
         // Validate the entire chunk before making paid requests.
@@ -208,41 +251,49 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
             bool missing = false;
             for (idx_t col = 0; col < args.ColumnCount(); ++col) if (args.data[col].GetValue(row).IsNull()) missing = true;
             if (missing) { result.SetValue(row, Value()); continue; }
+            if (keep && !log) { log = &GetErrorLog(state.GetContext()); log->Start(); }
             auto input = args.data[0].GetValue(row).ToString();
             auto instructions = args.data[1].GetValue(row).ToString();
-            Json questions;
-            if (MODE == Mode::Answers) questions = Json::parse(instructions);
-            else {
-                Json labels = nullptr, descriptions = nullptr;
-                if (MODE == Mode::Choice || MODE == Mode::Score || MODE == Mode::ChoiceDetail || MODE == Mode::ScoreDetail) {
-                    labels = Json::array();
-                    auto options = args.data[2].GetValue(row);
-                    if (args.data[2].GetType().id() == LogicalTypeId::MAP) {
-                        descriptions = Json::array();
-                        for (const auto &entry : MapValue::GetChildren(options)) {
-                            auto &kv = StructValue::GetChildren(entry);
-                            if (kv[0].IsNull()) throw std::runtime_error("NULL option is not allowed");
-                            labels.push_back(kv[0].ToString());
-                            descriptions.push_back(kv[1].IsNull() ? Json(nullptr) : Json(kv[1].ToString()));
-                        }
-                    } else {
-                        for (const auto &label : ListValue::GetChildren(options)) {
-                            if (label.IsNull()) throw std::runtime_error("NULL option is not allowed");
-                            labels.push_back(label.ToString());
+            try {
+                Json questions;
+                if (MODE == Mode::Answers) questions = Json::parse(instructions);
+                else {
+                    Json labels = nullptr, descriptions = nullptr;
+                    if (MODE == Mode::Choice || MODE == Mode::Score || MODE == Mode::ChoiceDetail || MODE == Mode::ScoreDetail) {
+                        labels = Json::array();
+                        auto options = args.data[2].GetValue(row);
+                        if (args.data[2].GetType().id() == LogicalTypeId::MAP) {
+                            descriptions = Json::array();
+                            for (const auto &entry : MapValue::GetChildren(options)) {
+                                auto &kv = StructValue::GetChildren(entry);
+                                if (kv[0].IsNull()) throw std::runtime_error("NULL option is not allowed");
+                                labels.push_back(kv[0].ToString());
+                                descriptions.push_back(kv[1].IsNull() ? Json(nullptr) : Json(kv[1].ToString()));
+                            }
+                        } else {
+                            for (const auto &label : ListValue::GetChildren(options)) {
+                                if (label.IsNull()) throw std::runtime_error("NULL option is not allowed");
+                                labels.push_back(label.ToString());
+                            }
                         }
                     }
+                    auto type = MODE == Mode::Choice || MODE == Mode::ChoiceDetail ? "choice"
+                                : MODE == Mode::Score || MODE == Mode::ScoreDetail ? "score" : "predicate";
+                    questions = Json::array({decide::Question(type, instructions, labels, descriptions)});
                 }
-                auto type = MODE == Mode::Choice || MODE == Mode::ChoiceDetail ? "choice"
-                            : MODE == Mode::Score || MODE == Mode::ScoreDetail ? "score" : "predicate";
-                questions = Json::array({decide::Question(type, instructions, labels, descriptions)});
+                double threshold = 0.5;
+                if (MODE == Mode::Predicate && args.ColumnCount() == 3) {
+                    threshold = args.data[2].GetValue(row).GetValue<double>();
+                    if (!std::isfinite(threshold) || threshold < 0 || threshold > 1) throw std::runtime_error("Threshold must be between 0 and 1");
+                }
+                pending.push_back({row, input, std::move(questions), threshold, {}, instructions});
+            } catch (const Exception &) { throw;
+            } catch (const std::exception &e) {
+                if (!keep) throw;
+                invalid[std::make_tuple(input, instructions, string(e.what()))].push_back(row);
             }
-            double threshold = 0.5;
-            if (MODE == Mode::Predicate && args.ColumnCount() == 3) {
-                threshold = args.data[2].GetValue(row).GetValue<double>();
-                if (!std::isfinite(threshold) || threshold < 0 || threshold > 1) throw std::runtime_error("Threshold must be between 0 and 1");
-            }
-            pending.push_back({row, std::move(input), std::move(questions), threshold});
         }
+        record_invalid();
         if (pending.empty()) return;
         auto config = Configuration(state.GetContext(), dry != nullptr);
         auto count = [&](uint64_t rows_sent, const vector<uint64_t> &bytes) {
@@ -253,7 +304,20 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
             for (const auto &row : pending) result.SetValue(row.row, Value());
         };
         // Check provider limits for every row before any paid request is sent.
-        for (const auto &row : pending) decide::CheckLimits(config.Spec(), row.questions);
+        if (!keep) for (const auto &row : pending) decide::CheckLimits(config.Spec(), row.questions);
+        else {
+            vector<PendingRow> valid;
+            for (auto &row : pending) {
+                try {
+                    decide::CheckLimits(config.Spec(), row.questions);
+                    valid.push_back(std::move(row));
+                } catch (const Exception &) { throw;
+                } catch (const std::exception &e) { invalid[std::make_tuple(row.input, row.question, string(e.what()))].push_back(row.row); }
+            }
+            pending = std::move(valid);
+            record_invalid();
+            if (pending.empty()) return;
+        }
         if (MODE == Mode::Answers) {
             // Preserve user-defined names and shared-input semantics for explicit questions.
             // Identical (input, questions) rows in the chunk are evaluated once.
@@ -290,13 +354,16 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
             else inserted.first->second->copies.push_back(&row);
         }
         vector<PendingBatch> batches;
+        vector<PendingRow *> oversized;
         for (const auto &entry : groups) {
             const auto &rows = entry.second;
             for (idx_t start = 0; start < rows.size(); start += batch_size) {
                 auto end = MinValue<idx_t>(start + batch_size, rows.size());
-                PlanBatch(config, vector<PendingRow *>(rows.begin() + start, rows.begin() + end), batches);
+                PlanBatch(config, vector<PendingRow *>(rows.begin() + start, rows.begin() + end), batches, keep ? &oversized : nullptr);
             }
         }
+        for (const auto *row : oversized)
+            Fail(*log, result, function, *row, decide::DecisionError(decide::ErrorKind::TooLarge, "Request exceeds " + config.LimitText()));
         if (dry) {
             uint64_t rows_sent = 0;
             vector<uint64_t> bytes;
@@ -312,7 +379,12 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
             const auto &answers = responses[b];
             for (idx_t i = 0; i < batch.rows.size(); ++i) {
                 const auto &answer = answers[i];
-                if (answer["type"] == "refusal") throw std::runtime_error(config.Name() + " refused this decision");
+                if (answer["type"] == "refusal") {
+                    decide::DecisionError refused(decide::ErrorKind::Refusal, config.Name() + " refused this decision");
+                    if (!keep) throw refused;
+                    Fail(*log, result, function, *batch.rows[i], refused);
+                    continue;
+                }
                 auto assign = [&](const PendingRow &row) {
                     if (MODE == Mode::Predicate) result.SetValue(row.row, Value(answer["probability"].get<double>() >= row.threshold));
                     if (MODE == Mode::Probability) result.SetValue(row.row, Value(answer["probability"].get<double>()));
@@ -411,6 +483,7 @@ static void LoadInternal(ExtensionLoader &loader) {
     loader.RegisterFunction(TableFunction("decision_providers", {}, ProvidersScan, ProvidersBind, ProvidersInit));
     RegisterDryRun(loader);
     RegisterEvaluateFunctions(loader);
+    RegisterErrorFunctions(loader);
 }
 void DecideExtension::Load(ExtensionLoader &loader) { LoadInternal(loader); }
 std::string DecideExtension::Name() { return "decide"; }

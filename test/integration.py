@@ -667,6 +667,36 @@ CREATE SECRET only_jev (TYPE decisions, API_KEY 'jev-key', SCOPE 'decisions://je
     except subprocess.TimeoutExpired:
         p.kill(); p.wait()
         raise AssertionError('decision_dry_run kept running after SIGINT')
+    # decisions_on_error='null': a failed row is NULL and its reason goes to decision_errors().
+    null = setup + "SET decisions_on_error='null';\n"
+    def errors(sql, prefix=null):
+        return run(sql + "; SELECT function, question, input, kind, message, request_id, rows::INTEGER AS rows FROM decision_errors() ORDER BY input", prefix=prefix)
+    rows = run("SELECT i, decision_choice('row ' || i,'Q', CASE WHEN i = 1 THEN ['a','a'] ELSE ['a','b'] END) AS v FROM range(3) t(i) ORDER BY i", prefix=null)
+    assert [r['v'] for r in rows] == ['a', None, 'a'], rows
+    e = errors("SELECT decision_choice('row ' || i,'Q', CASE WHEN i = 1 THEN ['a','a'] ELSE ['a','b'] END) FROM range(3) t(i)")
+    assert [(x['function'], x['input'], x['kind'], x['rows']) for x in e] == [('decision_choice', 'row 1', 'invalid', 1)] and 'unique' in e[0]['message'] and not e[0]['message'].startswith('Decisions')
+    e = errors("SELECT decision('x','Q', 2) FROM range(3)")
+    assert [(x['kind'], x['rows']) for x in e] == [('invalid', 3)] and 'Threshold' in e[0]['message']
+    rows = run("SELECT decision_prob(x,'Q') AS v FROM (VALUES ('yes'), (repeat('x',10000000))) t(x)", prefix=null)
+    assert sorted(r['v'] is None for r in rows) == [False, True]
+    assert errors("SELECT decision_prob(x,'Q') FROM (VALUES ('yes'), (repeat('x',10000000))) t(x)")[0]['kind'] == 'too_large'
+    before = len(requests)
+    rows = run("SELECT x, decision_prob(x,'Q') AS v FROM (VALUES ('yes'), ('refuse')) t(x) ORDER BY x", prefix=null)
+    assert [r['v'] for r in rows] == [None, .8] and len(requests) == before + 1
+    e = errors("SELECT decision_prob(x,'Q') FROM (VALUES ('yes'), ('refuse')) t(x)")
+    assert [(x['input'], x['kind'], x['message']) for x in e] == [('refuse', 'refusal', 'OpenAI Decisions refused this decision')]
+    assert run("SELECT decision_choice_detail('refuse','Q',['a','b']) IS NULL AS v", prefix=null)[0]['v'] is True
+    # NULL arguments are not failures; two functions in one statement both record.
+    e = errors("SELECT decision_prob(NULL,'Q'), decision_prob('refuse','Q1'), decision_score('x','Q2',['low']) ")
+    assert sorted(x['kind'] for x in e) == ['invalid', 'refusal'], e
+    # The log: replaced by the next statement that runs a decide function, kept when read, empty in a new session.
+    log = "SELECT count(*)::INTEGER AS n FROM decision_errors()"
+    assert run(f"SELECT decision_prob('refuse','Q'); {log}; {log}", prefix=null)[0]['n'] == 1
+    assert run(f"SELECT decision_prob('refuse','Q'); SELECT decision_prob('yes','Q'); {log}", prefix=null)[0]['n'] == 0
+    assert run(log, prefix=null)[0]['n'] == 0
+    assert run(f"SELECT decision_prob('refuse','Q'); SELECT 1; {log}", prefix=null)[0]['n'] == 1
+    run("SET decisions_on_error='skip'; SELECT decision_prob('x','Q')", fail="decisions_on_error must be 'fail' or 'null'")
+    run("SELECT decision_prob('refuse','Q')", fail='refused')  # 'fail' stays the default
     print('Passed SQL/HTTP integration checks, including batching, NULL mapping, chunk boundaries, payload splitting, and failures; no live API requests.')
 finally:
     server.shutdown()
