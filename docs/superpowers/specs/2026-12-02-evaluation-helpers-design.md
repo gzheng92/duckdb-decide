@@ -76,9 +76,6 @@ Rules for picking the best threshold:
 - `best_threshold` is the winning range's midpoint, which leaves the most room on both sides for
   new scores. *(maintainer's correction after review of PR #25: (0.1, no) and (0.9, yes) must give
   0.5, not the observed 0.9, and the midpoint is always used, never moved toward 0.5)*
-- `best_threshold` is rounded to 3 decimals *(maintainer's call)*. When the range is narrower than
-  that and the rounded value would fall outside it, more decimals are used, so rounding never
-  changes which rows count as yes. *(my call)*
 - If several ranges tie on agreement, the one whose midpoint is closest to 0.5 (`decision`'s
   default) wins, then the lower midpoint. Probabilities are distinct by exact double equality. *(my call)*
 - `best_threshold` and `calibration` are computed even when a `threshold` is given, so a user can

@@ -214,9 +214,6 @@ try:
     # Every cutoff in (0.1, 0.9] agrees fully; its midpoint 0.5 is used, not the observed 0.9.
     e = run("SELECT e.best_threshold AS t, e.agreement AS a FROM (SELECT decision_eval_binary(l,p) AS e FROM (VALUES (false,0.1),(true,0.9)) t(l,p))")[0]
     assert e == {'t': 0.5, 'a': 1.0}, e
-    # Midpoints are rounded to 3 decimals: (0.2, 0.4] gives 0.3, not 0.30000000000000004.
-    e = run("SELECT (decision_eval_binary(l,p)).best_threshold AS t FROM (VALUES (false,0.2),(true,0.4)) t(l,p)")[0]
-    assert e['t'] == 0.3, e
     e = run(f"SELECT (decision_eval_binary(l,p,0.75)).recall AS r FROM ({b1})")[0]
     assert e['r'] == 0.5
     rows = run(f"SELECT v, (decision_eval_binary(l,p)).agreement AS a FROM (SELECT *, 'x' AS v FROM ({b1}) UNION ALL SELECT true, 0.9, 'y') GROUP BY v ORDER BY v")

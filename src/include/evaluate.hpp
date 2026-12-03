@@ -94,8 +94,8 @@ inline BinaryResult EvaluateBinary(const std::vector<bool> &labels, const std::v
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return probs[a] < probs[b]; });
 
     size_t pos_below = 0, neg_below = 0; // rows with p < t
-    double best_t = 0, best_agree = -1, best_dist = 0, best_lo = 0, best_hi = 0;
-    bool have_best = false, best_is_lowest = false, lowest = true;
+    double best_t = 0, best_agree = -1, best_dist = 0;
+    bool have_best = false;
     auto consider = [&](double lo, double hi) {
         const double t = (lo + hi) / 2;
         const size_t tp = r.positives - pos_below;
@@ -109,11 +109,7 @@ inline BinaryResult EvaluateBinary(const std::vector<bool> &labels, const std::v
             best_t = t;
             best_agree = agree;
             best_dist = dist;
-            best_lo = lo;
-            best_hi = hi;
-            best_is_lowest = lowest;
         }
-        lowest = false;
     };
     size_t i = 0;
     double prev = 0;
@@ -129,18 +125,6 @@ inline BinaryResult EvaluateBinary(const std::vector<bool> &labels, const std::v
     // "Predict nothing positive": cutoffs above every probability; unavailable when max_p == 1.0.
     if (prev < 1.0) {
         consider(prev, 1.0);
-    }
-    // Report the midpoint rounded to 3 decimals. If the range is so narrow that the rounded value
-    // falls outside it, which would change the answers, use more decimals until it fits.
-    // Only the lowest range, [0, p1], includes its lower end.
-    for (int digits = 3; digits <= 15; ++digits) {
-        const double scale = std::pow(10.0, digits);
-        const double rounded = std::round(best_t * scale) / scale;
-        const bool above_lo = best_is_lowest ? rounded >= best_lo : rounded > best_lo;
-        if (above_lo && rounded <= best_hi) {
-            best_t = rounded;
-            break;
-        }
     }
     r.best_threshold = best_t;
 
