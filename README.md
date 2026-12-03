@@ -22,8 +22,10 @@ TypeSafe Jev, provider files, `decision_providers()`, and per-provider secret
 scopes need extension 0.2.1 or later. `decision_choice_detail`,
 `decision_score_detail`, `decisions_concurrency`, and per-provider request limits
 need 0.2.2 or later. `decision_dry_run`, option descriptions as a `MAP`, the
-`decision_eval_*` evaluation functions, `decisions_on_error`, and
-`decision_errors()` need 0.2.3 or later. Check your installed version with
+`decision_eval_*` evaluation functions, `decisions_on_error`,
+`decision_errors()`, `decision_answers_detail`, and the typed `decision_answers`,
+which returns a STRUCT instead of JSON text, need 0.3.0 or later; see
+[Upgrading from 0.2](#several-questions-at-once). Check your installed version with
 `SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'decide';`
 and run `UPDATE EXTENSIONS (decide);` to pick up the latest community build.
 
@@ -32,7 +34,7 @@ and run `UPDATE EXTENSIONS (decide);` to pick up the latest community build.
 DuckDB loads an extension only into the DuckDB version it was built for. Only
 DuckDB **2.0.x** (LTS) is supported, on the
 [`v2.x`](https://github.com/gzheng92/duckdb-decide/tree/v2.x) branch with extension
-releases `v0.2.*`.
+releases `v0.2.*` and `v0.3.*`.
 
 DuckDB versions before 2.0 are no longer supported. The last release for DuckDB
 1.5.x is [`v0.1.1`](https://github.com/gzheng92/duckdb-decide/releases/tag/v0.1.1);
@@ -247,7 +249,8 @@ small C++ class registered in `WireFormats()` in `src/include/providers.hpp`.
 | `decision_score(input, question, ordered_labels \| MAP(label, description))` | DOUBLE, weighted level index starting at 0 |
 | `decision_choice_detail(input, question, labels \| MAP(label, description))` | STRUCT(choice, confidence, probabilities, model) |
 | `decision_score_detail(input, question, ordered_labels \| MAP(label, description))` | STRUCT(score, confidence, probabilities, model) |
-| `decision_answers(input, questions_json)` | VARCHAR containing the answers JSON array |
+| `decision_answers(input, questions_json)` | STRUCT with one field per question, then `_refused`; see [Several questions at once](#several-questions-at-once) |
+| `decision_answers_detail(input, questions_json)` | STRUCT with one STRUCT per question (answer, confidence, probabilities, `refused`), then `_model`; see [Several questions at once](#several-questions-at-once) |
 | `decision_errors()` | Table of the rows that failed in the last statement run with `decisions_on_error = 'null'`; see [When some rows fail](#when-some-rows-fail) |
 | `decision_dry_run(query[, price_per_million_tokens := ..., seconds_per_request := ...])` | Table with one row: what `query` would send; see [Dry run](#dry-run) |
 | `decision_eval_binary(label, prob[, threshold])` | STRUCT(n, positives, best_threshold, threshold, agreement, kappa, precision, recall, calibration); `prob` may be a BOOLEAN |
@@ -261,10 +264,12 @@ SELECT decision_choice(body, 'Which team?',
 
 Map keys are the labels, in the order written; a NULL description uses the label.
 
-Any top-level NULL argument produces SQL NULL without making a request. Empty,
-duplicate, or NULL option labels, and empty-string descriptions, are errors. Typed functions raise an error on
-refusal instead of turning it into false or zero. `decision_answers` preserves
-refusal objects alongside successful answers. 
+Any top-level NULL argument produces SQL NULL without making a request, with one
+exception: `decision_answers` and `decision_answers_detail` need a question
+list, so a NULL list fails the query. Empty, duplicate, or NULL option labels,
+and empty-string descriptions, are errors. Typed functions raise an error on refusal instead of turning it into
+false or zero. `decision_answers` marks refused questions in its `_refused` field
+instead, and `decision_answers_detail` sets each refused question's `refused`.
 The detail functions return the same answer as `decision_choice` and
 `decision_score`, plus what the provider reports about it:
 
@@ -294,17 +299,97 @@ FROM d;
 Pick the cutoffs from labeled examples; confidence describes the spread of the
 answer, not whether it is correct.
 
-For multiple independent questions about a shared input, pass the documented questions array:
+### Several questions at once
+
+For multiple independent questions about a shared input,
+pass a questions array to `decision_answers`. It returns a STRUCT with one field
+per question, named by the question's `name`, in list order:
 
 ```sql
-SELECT decision_answers('A customer reports a broken screen.', '[
+WITH d AS (
+  SELECT ticket_id, decision_answers(body, '[
+    {"type":"predicate","name":"damaged","instructions":"Does this report damage?"},
+    {"type":"choice","name":"route","instructions":"Which team?","choices":[
+      {"value":"support","description":"Faulty products"},
+      {"value":"billing","description":"Payments and refunds"}
+    ]}
+  ]') AS r
+  FROM tickets
+)
+SELECT ticket_id, r.route, r.damaged >= 0.7 AS damaged
+FROM d;
+-- r is {'damaged': 0.92, 'route': 'support', '_refused': []}
+```
+
+| Question type | Field type | Value |
+| --- | --- | --- |
+| `predicate` | DOUBLE | probability the condition is true, as `decision_prob` |
+| `choice` | VARCHAR | the chosen value, as `decision_choice` |
+| `score` | DOUBLE | weighted level index from 0, as `decision_score` |
+
+The last field, `_refused`, is a `VARCHAR[]` of the names of refused questions,
+in list order; it is empty when none were. A refused question's field is NULL,
+and the other questions in the row keep their answers.
+
+The question list must be a constant (a literal, or an expression of literals),
+because each question becomes a field of the result. A column, a subquery, or a
+prepared-statement parameter fails with `decision_answers needs a constant
+question list, because each question becomes a field of the result`. The list
+is checked before anything is sent, in both `decisions_on_error` modes: its
+shape, the active provider's limits and name rules, its names, and its options.
+Every question needs a string `name`, names must be unique ignoring case (`Route`
+and `route` clash, since DuckDB field names ignore case), and `_refused` and
+`_model` are reserved. Each choice needs a nonempty string `value` and each level
+a nonempty string `label`, unique within the question, and a `description`, if given, must
+be a string. Quote names that are not plain identifiers: `r."has space"`.
+
+A macro cannot take the list as a parameter: `CREATE MACRO m(x, q) AS
+decision_answers(x, q)` fails, because the list must be constant. Put the
+literal list in the macro body instead. The functions are volatile, so `SELECT
+decision_answers(x, q).a, decision_answers(x, q).b` makes two paid requests per
+row; compute the result once in a CTE or subquery, as above, and read its
+fields from there.
+
+`decision_answers_detail` takes the same arguments and returns, for each
+question, a STRUCT with the answer plus what the provider reports about it, then
+a last `_model` field (VARCHAR) with the model that answered:
+
+| Question type | Field type |
+| --- | --- |
+| `predicate` | STRUCT(probability DOUBLE, refused BOOLEAN) |
+| `choice` | STRUCT(choice VARCHAR, confidence DOUBLE, probabilities MAP(VARCHAR, DOUBLE), refused BOOLEAN) |
+| `score` | STRUCT(score DOUBLE, confidence DOUBLE, probabilities MAP(VARCHAR, DOUBLE), refused BOOLEAN) |
+
+`confidence` and `probabilities` mean what they do in `decision_choice_detail`
+and `decision_score_detail`, and are NULL when the provider omits them; a
+distribution that is present but invalid fails the request as a `bad_answer`. A
+refused question has `refused = true` and every other field NULL; answered
+questions have `refused = false`. There is no `_refused` list. Store the whole
+result to keep the probabilities for later threshold work:
+
+```sql
+CREATE TABLE t AS
+SELECT id, decision_answers_detail(body, '[
   {"type":"predicate","name":"damaged","instructions":"Does this report damage?"},
   {"type":"choice","name":"route","instructions":"Which team?","choices":[
-    {"value":"support","description":"Faulty products"},
-    {"value":"billing","description":"Payments and refunds"}
-  ]}
-]');
+    {"value":"support"},{"value":"billing"}]}
+]') AS d
+FROM tickets;
+-- d is {'damaged': {'probability': 0.92, 'refused': false},
+--       'route': {'choice': 'support', 'confidence': 0.53, 'probabilities': {'support': 0.9, 'billing': 0.1}, 'refused': false},
+--       '_model': 'gpt-6-luna'}
 ```
+
+Upgrading from 0.2: `decision_answers` returned the answers as JSON text. Read
+fields instead, or use `to_json(decision_answers(...))` for JSON:
+
+```sql
+-- 0.2: decision_answers(x, q)->>'$[1].choice'
+-- 0.3: decision_answers(x, q).route
+```
+
+0.3 also rejects, when the query starts, a per-row question list, questions
+without names, and a NULL list.
 
 ## Execution and limits
 
@@ -326,8 +411,9 @@ SET decisions_batch_size = 1;  -- disable cross-row batching; original input for
 Batching shares evidence across records, so compare results against batch size 1
 on representative labeled data before choosing a larger batch. This is an
 extension technique using multiple API questions, not a native multi-input API.
-`decision_answers` preserves user-defined question names and makes one request
-per distinct row (identical input and questions in a chunk share one request);
+`decision_answers` and `decision_answers_detail` preserve user-defined question
+names and make one request per distinct row (identical inputs in a chunk share
+one request);
 its explicit questions already share that row's input.
 
 Each chunk's requests run up to **4 at a time** by default:
@@ -435,7 +521,7 @@ keeps `exact` true.
   `requests`, and the byte counts. With `'fail'` such a row is an error, as in a
   real run. A dry run never changes your `decision_errors()` log.
 
-> **Version note:** added in 0.2.3.
+> **Version note:** added in 0.3.0.
 
 ### When some rows fail
 
@@ -459,7 +545,7 @@ one row per failed distinct input in a chunk:
 | Column | Meaning |
 | --- | --- |
 | `function` | the function, such as `decision_prob` |
-| `question` | the instructions text; for `decision_answers`, the questions JSON |
+| `question` | the instructions text; for `decision_answers` and `decision_answers_detail`, the questions JSON |
 | `input` | the input as sent for that row |
 | `kind` | why it failed; see below |
 | `message` | the text the error would have had in `'fail'` mode, without the `Decisions: ` prefix |
@@ -468,9 +554,9 @@ one row per failed distinct input in a chunk:
 
 | `kind` | Means | Cause |
 | --- | --- | --- |
-| `invalid` | data | the row's own arguments, before any request: a NULL, empty, or duplicate label, a threshold outside 0 to 1, a provider limit on choices, levels, or questions, or an invalid `decision_answers` question list |
+| `invalid` | data | the row's own arguments, before any request: a NULL, empty, or duplicate label, a threshold outside 0 to 1, or a provider limit on choices or levels (a `decision_answers` or `decision_answers_detail` question list is checked when the query starts, so a bad one fails the query instead) |
 | `too_large` | data | the row alone exceeds the request size limit |
-| `refusal` | data | the model refused that row (typed functions; `decision_answers` still returns refusals as JSON) |
+| `refusal` | data | the model refused that row (typed functions; `decision_answers` lists refused questions in `_refused`, and `decision_answers_detail` sets each one's `refused`, instead) |
 | `bad_answer` | provider | the response could not be used: an answer out of range, an unknown choice, a count, identity, or type mismatch, or malformed probabilities |
 | `rejected` | data or request | any other HTTP 4xx, such as 400, 413, or 422 |
 | `network` | network | 429 (not quota), 503, or 529 after the retries described above; or, without a retry, 408, any other 5xx, or a transport failure such as the 30-second timeout |
@@ -516,7 +602,7 @@ failed distinct input, with no size limit.
 DuckDB's `TRY(...)` is not recommended here. It re-sends a failed batch one row at
 a time, which costs more, and it returns NULL with no reason.
 
-> **Version note:** added in 0.2.3.
+> **Version note:** added in 0.3.0.
 
 ## Evaluating against labels
 

@@ -445,12 +445,12 @@ try:
     run("SET enable_external_access=false; SELECT decision_prob('x','Q')", fail='external access')
     questions = json.dumps([{'type':'predicate','name':'one','instructions':'Q'}, {'type':'predicate','name':'two','instructions':'Q2'}])
     rows = run(f"SELECT decision_answers('x','{questions}') AS v")
-    assert len(json.loads(rows[0]['v'])) == 2
+    assert rows[0]['v'] == {'one': .8, 'two': .8, '_refused': []}, rows
     before = len(requests)
     rows = run(f"SELECT decision_answers('x','{questions}') AS v FROM range(5)")
-    assert len(rows) == 5 and len(set(r['v'] for r in rows)) == 1 and len(requests) == before + 1
+    assert len(rows) == 5 and all(r['v'] == rows[0]['v'] for r in rows) and len(requests) == before + 1
     rows = run(f"SELECT decision_answers('refuse','{questions}') AS v")
-    assert json.loads(rows[0]['v'])[0]['type'] == 'refusal'
+    assert rows[0]['v'] == {'one': None, 'two': None, '_refused': ['one', 'two']}, rows
     run("SELECT decision_prob('x','Q')", prefix=f"LOAD '{EXT}';", fail='OPENAI_API_KEY')
     secret = run("SELECT secret_string FROM duckdb_secrets() WHERE type='decisions'")
     assert 'mock-key' not in secret[0]['secret_string']
@@ -480,8 +480,8 @@ try:
     assert clef_requests[-1]['model'] == 'clef-flash'
     questions = json.dumps([{'type':'predicate','name':'one','instructions':'Q'},
                             {'type':'choice','name':'two','instructions':'Q2','choices':[{'value':'a','description':'A'},{'value':'b','description':'B'}]}])
-    answers = json.loads(cf(f"SELECT decision_answers('x','{questions}') AS v")[0]['v'])
-    assert [a['type'] for a in answers] == ['predicate', 'choice'] and answers[0]['probability'] == .8
+    answers = cf(f"SELECT decision_answers('x','{questions}') AS v")[0]['v']
+    assert answers == {'one': .8, 'two': 'a', '_refused': []}, answers
     assert clef_requests[-1]['questions']['two']['criteria'] == {'a': 'A', 'b': 'B'}
     bad = json.dumps([{'type':'predicate','name':'has space','instructions':'Q'}])
     cf(f"SELECT decision_answers('x','{bad}')", fail='may use only letters')
@@ -528,7 +528,7 @@ try:
     jev("SET decisions_model='jev-1.14.0'; SELECT decision_prob('yes','Q') AS v")
     assert jev_requests[-1]['model'] == 'jev-1.14.0'
     spaced = json.dumps([{'type':'predicate','name':'has space','instructions':'Q'}])
-    assert json.loads(jev(f"SELECT decision_answers('x','{spaced}') AS v")[0]['v'])[0]['name'] == 'has space'
+    assert jev(f"SELECT (decision_answers('x','{spaced}')).\"has space\" AS v")[0]['v'] == .8
     jev("SELECT decision_choice('unknown','Q',['a','b'])", fail='unknown choice')
     proto = json.dumps([{'type':'predicate','name':'__proto__','instructions':'Q'}])
     jev(f"SELECT decision_answers('x','{proto}')", fail="'__proto__' is reserved")
@@ -780,25 +780,95 @@ CREATE SECRET only_jev (TYPE decisions, API_KEY 'jev-key', SCOPE 'decisions://je
     # Repeated decision_answers inputs share one request and one record.
     e = errors(f"SELECT decision_answers('reject 3','{two}') FROM range(3)")
     assert [(x['kind'], x['rows'], x['request_id']) for x in e] == [('rejected', 3, 'req_3')], e
-    # An invalid decision_answers question list is the row's own data: NULL and an invalid record.
-    unknown = json.dumps([{'type':'nope','name':'a','instructions':'Q'}])
-    for bad, text in [(unknown, 'Unknown question type'), ('[]', 'Questions must be a nonempty array')]:
-        q = f"SELECT q = '{two}' AS good, decision_answers('x', q) IS NULL AS v FROM (VALUES ('{two}'), ('{bad}')) t(q)"
-        assert sorted((r['good'], r['v']) for r in run(q, prefix=null)) == [(False, True), (True, False)], bad
-        e = errors(q)
-        assert [(x['kind'], x['question'], x['message'], x['rows']) for x in e] == [('invalid', bad, text, 1)], e
-        run(f"SELECT decision_answers('x','{bad}')", fail=text)  # 'fail' mode is unchanged
-    # So is a question list the provider's format cannot encode, checked before sending.
-    one = json.dumps([{'type':'predicate','name':'one','instructions':'Q'}])
-    q = f"SELECT q = '{one}' AS good, decision_answers('x', q) IS NULL AS v FROM (VALUES ('{one}'), ('{spaced}')) t(q)"
-    cf_null = clef_setup + "SET decisions_on_error='null';\n"
-    before = len(clef_requests)
-    assert sorted((r['good'], r['v']) for r in run(q, prefix=cf_null)) == [(False, True), (True, False)]
-    assert len(clef_requests) == before + 1
-    e = errors(q, prefix=cf_null)
-    assert [(x['kind'], x['question']) for x in e] == [('invalid', spaced)] and 'may use only letters' in e[0]['message'], e
-    d = dry(q, prefix=cf_null)
-    assert (d['calls'], d['rows_failing'], d['requests']) == (2, 1, 1), d
+    # Typed decision_answers: one field per question, then _refused
+    mixed = json.dumps([{'type':'predicate','name':'damaged','instructions':'Q'},
+                        {'type':'choice','name':'route','instructions':'Q2','choices':[{'value':'support'},{'value':'billing'}]},
+                        {'type':'score','name':'urgency','instructions':'Q3','levels':[{'label':'low'},{'label':'mid'},{'label':'high'}]}])
+    r = run(f"SELECT decision_answers('x','{mixed}') AS v")[0]['v']
+    assert r == {'damaged': 0.8, 'route': 'support', 'urgency': 1.25, '_refused': []}, r
+    t = run(f"SELECT typeof(decision_answers('x','{mixed}')) AS t")[0]['t']
+    assert t == 'STRUCT(damaged DOUBLE, route VARCHAR, urgency DOUBLE, _refused VARCHAR[])', t
+    # Join on a field
+    assert run(f"SELECT count(*) AS n FROM (VALUES ('support')) t(team) JOIN (SELECT decision_answers('x','{mixed}') AS r) ON t.team = r.route")[0]['n'] == 1
+    # Refusal: NULL fields, names in _refused; copies agree (Review Focus 4)
+    rows = run(f"SELECT decision_answers('refuse','{mixed}') AS v FROM range(3)")
+    assert all(r['v'] == {'damaged': None, 'route': None, 'urgency': None, '_refused': ['damaged', 'route', 'urgency']} for r in rows), rows
+    # NULL input
+    assert run(f"SELECT decision_answers(NULL,'{mixed}') IS NULL AS z")[0]['z'] is True
+    # Constant-list rule, NULL list, prepared statements (Review Focus 1)
+    run(f"SELECT decision_answers('x', q) FROM (VALUES ('{mixed}')) t(q)", fail='decision_answers needs a constant question list, because each question becomes a field of the result')
+    run("SELECT decision_answers('x', NULL)", fail='decision_answers needs a question list, not NULL')
+    run("PREPARE p AS SELECT decision_answers('x', ?); EXECUTE p('[]')", fail='needs a constant question list')
+    # Names
+    run("SELECT decision_answers('x','[{\"type\":\"predicate\",\"instructions\":\"Q\"}]')", fail='Every question needs a name')
+    run("SELECT decision_answers('x','[{\"type\":\"predicate\",\"name\":\"Route\",\"instructions\":\"Q\"},{\"type\":\"predicate\",\"name\":\"route\",\"instructions\":\"Q\"}]')",
+        fail="Question names must be unique ignoring case: 'Route' and 'route'")
+    for reserved in ('_refused', '_model'):
+        run(f"SELECT decision_answers('x','[{{\"type\":\"predicate\",\"name\":\"{reserved}\",\"instructions\":\"Q\"}}]')", fail=f"Question name '{reserved}' is reserved")
+    # A bad list fails before sending, in 'null' mode too
+    before = len(requests)
+    run("SELECT decision_answers('x','[{\"type\":\"bogus\",\"name\":\"a\",\"instructions\":\"Q\"}]')", prefix=null, fail='Unknown question type')
+    assert len(requests) == before
+    # Choices and levels are checked at bind: nothing is sent, in 'null' mode too
+    def choice(choices, **extra):
+        return json.dumps([{'type':'choice','name':'route','instructions':'Q','choices':choices, **extra}])
+    def score(levels):
+        return json.dumps([{'type':'score','name':'urgency','instructions':'Q','levels':levels}])
+    need_value = 'Question \'route\': each choice needs a nonempty string "value"'
+    need_label = 'Question \'urgency\': each level needs a nonempty string "label"'
+    for bad, text in [(choice(['a', 'b']), need_value),
+                      (choice([{'value': 1}, {'value': 'b'}]), need_value),
+                      (choice([{'value': 'a'}, {'value': ''}]), need_value),
+                      (choice([{'value': 'a'}, {'value': 'a'}]), "Question 'route': choice values must be unique: 'a'"),
+                      (choice([{'value': 'a', 'description': 5}, {'value': 'b'}]), "Question 'route': a description must be a string"),
+                      (score([{}, {}]), need_label),
+                      (score([{'label': 'low'}, {'label': 'low'}]), "Question 'urgency': level labels must be unique: 'low'"),
+                      (score([{'label': 'low', 'description': ['x']}, {'label': 'high'}]), "Question 'urgency': a description must be a string")]:
+        for fn in ('decision_answers', 'decision_answers_detail'):
+            for prefix in (setup, null):
+                before = len(requests)
+                run(f"SELECT {fn}('x','{bad}')", prefix=prefix, fail=text)
+                assert len(requests) == before, (bad, fn)
+    ok = choice([{'value': 'support', 'description': None}, {'value': 'billing', 'description': 'Money'}])
+    assert run(f"SELECT decision_answers('x','{ok}').route AS v")[0]['v'] == 'support'
+    run("SELECT decision_answers('x','[{\"type\":\"predicate\",\"name\":7,\"instructions\":\"Q\"}]')", fail='Every question needs a string name')
+    # Quoted names (Review Focus 3), read from one call as the README advises
+    odd = json.dumps([{'type':'predicate','name':'has space','instructions':'Q'}, {'type':'predicate','name':'select','instructions':'Q'}])
+    r = run(f"SELECT r.\"has space\" AS a, r.\"select\" AS b FROM (SELECT decision_answers('x','{odd}') AS r)")[0]
+    assert r == {'a': 0.8, 'b': 0.8}, r
+    # Two calls with different lists in one SELECT keep their own types (Review Focus 2)
+    r = run(f"SELECT decision_answers('x','{mixed}') AS a, decision_answers('x','{two}') AS b")[0]
+    assert set(r['a']) == {'damaged', 'route', 'urgency', '_refused'} and set(r['b']) == {'one', 'two', '_refused'}, r
+    # Dry run (Review Focus 5)
+    dry(f"SELECT decision_answers('x', q) FROM (VALUES ('{two}')) t(q)", fail='needs a constant question list')
+    assert dry(f"SELECT decision_answers('row ' || i,'{two}') FROM range(5) t(i)")['calls'] == 5
+    # decision_answers_detail: per-question STRUCTs, then _model
+    d = run(f"SELECT decision_answers_detail('x','{mixed}') AS v")[0]['v']
+    assert d['damaged'] == {'probability': 0.8, 'refused': False}, d
+    assert d['route'] == {'choice': 'support', 'confidence': 0.6, 'probabilities': {'support': 0.7, 'billing': 0.3}, 'refused': False}, d
+    assert d['urgency']['score'] == 1.25 and d['urgency']['refused'] is False and list(d['urgency']['probabilities']) == ['low', 'mid', 'high'], d
+    assert d['_model'] == 'gpt-6-luna-2026-10-01', d
+    t = run(f"SELECT typeof(decision_answers_detail('x','{mixed}')) AS t")[0]['t']
+    assert t.startswith('STRUCT(damaged STRUCT(probability DOUBLE, refused BOOLEAN), route STRUCT(choice VARCHAR, confidence DOUBLE, probabilities MAP(VARCHAR, DOUBLE), refused BOOLEAN)') and t.endswith('_model VARCHAR)'), t
+    d = run(f"SELECT decision_answers_detail('refuse','{mixed}') AS v")[0]['v']
+    assert d['route'] == {'choice': None, 'confidence': None, 'probabilities': None, 'refused': True}, d
+    assert d['damaged'] == {'probability': None, 'refused': True}, d
+    assert d['urgency'] == {'score': None, 'confidence': None, 'probabilities': None, 'refused': True}, d
+    run(f"SELECT decision_answers_detail('x', q) FROM (VALUES ('{mixed}')) t(q)", fail='decision_answers_detail needs a constant question list')
+    # An invalid distribution is a bad answer for the request
+    e = errors(f"SELECT decision_answers_detail('bad-sum','{mixed}')")
+    assert e[0]['function'] == 'decision_answers_detail' and e[0]['kind'] == 'bad_answer' and e[0]['request_id'] == 'req_badsum', e
+    assert dry(f"SELECT decision_answers_detail('row ' || i,'{two}') FROM range(5) t(i)")['calls'] == 5
+    # 'null' mode: a failed request gives a NULL STRUCT and one record
+    rows = run(f"SELECT decision_answers('reject 2','{two}') IS NULL AS z", prefix=null)
+    assert rows[0]['z'] is True
+    for fn in ('decision_answers', 'decision_answers_detail'):
+        e = errors(f"SELECT {fn}('reject 2','{two}') IS NULL AS z")
+        assert len(e) == 1 and e[0]['function'] == fn and e[0]['question'] == two, e
+    assert run(f"SELECT decision_answers_detail('reject 2','{two}') IS NULL AS z", prefix=null)[0]['z'] is True
+    # Bind needs no key and no external access
+    assert dry(f"SELECT decision_answers('row ' || i,'{two}') FROM range(5) t(i)", prefix=bare)['calls'] == 5
+    run(f"SET enable_external_access=false; PREPARE p AS SELECT decision_answers('x', '{two}'); SELECT 1 AS ok")
     # Dry run in 'null' mode counts rows that fail before sending; the caller's log is untouched.
     d = dry("SELECT decision_choice('row ' || i,'Q', CASE WHEN i = 1 THEN ['a','a'] ELSE ['a','b'] END) FROM range(3) t(i)", prefix=null)
     assert (d['calls'], d['rows_failing'], d['rows_sent'], d['duplicates_merged'], d['requests']) == (3, 1, 2, 0, 1), d

@@ -8,7 +8,7 @@ query IIIII
 SELECT decision(NULL, 'Q') IS NULL, decision_prob('x', NULL) IS NULL,
        decision_choice(NULL, 'Q', ['a']) IS NULL,
        decision_score(NULL, 'Q', ['a', 'b']) IS NULL,
-       decision_answers(NULL, '[]') IS NULL;
+       decision_answers(NULL, '[{"type":"predicate","name":"a","instructions":"Q"}]') IS NULL;
 ----
 true	true	true	true	true
 

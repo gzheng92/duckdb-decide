@@ -99,7 +99,7 @@ instructions and is not a representative accuracy benchmark.
 - Standard `make release` and `make test_release` passed, including the
   SQLLogicTest. Windows, macOS, Linux ARM, and the vcpkg dependency resolution
   are covered only by the distribution workflow, not by local runs.
-- Release lines: this branch (`v2.x`) ships `0.2.*` for DuckDB 2.0. DuckDB 1.5.6
+- Release lines: this branch (`v2.x`) ships `0.3.*` (earlier `0.2.*`) for DuckDB 2.0. DuckDB 1.5.6
   stayed on `v1.x` as `0.1.*` (no longer supported as of November 2026). The 2.0
   artifact reports version `0.2.0`; official DuckDB 2.0.0 rejects 1.5.6 builds, so
   the lines needed separate releases.

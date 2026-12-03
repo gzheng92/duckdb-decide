@@ -6,6 +6,8 @@
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "answers.hpp"
 #include "client.hpp"
 #include "dry_run.hpp"
 #include "error_log.hpp"
@@ -56,7 +58,7 @@ decide::Config Configuration(ClientContext &context, bool counting) {
     }
     return config;
 }
-enum class Mode { Predicate, Probability, Choice, Score, Answers, ChoiceDetail, ScoreDetail };
+enum class Mode { Predicate, Probability, Choice, Score, Answers, AnswersDetail, ChoiceDetail, ScoreDetail };
 // Result types of decision_choice_detail and decision_score_detail.
 static LogicalType DetailType(bool choice) {
     child_list_t<LogicalType> fields;
@@ -70,7 +72,7 @@ static LogicalType DetailType(bool choice) {
 // level label, in level order), plus the model that answered. Missing fields are NULL.
 // Distribution keys for a detail question: choice values, or level indexes as strings. labels,
 // when given, receives the matching display labels.
-static vector<string> DetailKeys(bool choice, const Json &question, vector<Value> *labels = nullptr) {
+vector<string> DetailKeys(bool choice, const Json &question, vector<Value> *labels) {
     vector<string> keys;
     if (choice) {
         for (const auto &option : question["choices"]) {
@@ -93,7 +95,9 @@ static void CheckDetail(bool choice, const Json &answers, const Json &questions)
         decide::Confidence(answers[i]);
     }
 }
-static Value DetailValue(bool choice, const Json &question, const Json &answer, const string &model) {
+// An answered choice or score question's confidence and probabilities, NULL where the provider
+// omitted them. Throws when a distribution that is present is malformed.
+std::pair<Value, Value> DetailExtras(bool choice, const Json &question, const Json &answer) {
     vector<Value> labels;
     auto keys = DetailKeys(choice, question, &labels);
     auto distribution = decide::Distribution(answer, keys);
@@ -105,11 +109,15 @@ static Value DetailValue(bool choice, const Json &question, const Json &answer, 
         for (const auto &v : distribution) values.emplace_back(Value::DOUBLE(v.get<double>()));
         probabilities = Value::MAP(LogicalType::VARCHAR, LogicalType::DOUBLE, std::move(labels), std::move(values));
     }
+    return {confidence.is_null() ? Value(LogicalType::DOUBLE) : Value::DOUBLE(confidence.get<double>()), std::move(probabilities)};
+}
+static Value DetailValue(bool choice, const Json &question, const Json &answer, const string &model) {
+    auto extras = DetailExtras(choice, question, answer);
     child_list_t<Value> fields;
     fields.emplace_back(Identifier(choice ? "choice" : "score"),
                         choice ? Value(answer["choice"].get<string>()) : Value::DOUBLE(answer["score"].get<double>()));
-    fields.emplace_back(Identifier("confidence"), confidence.is_null() ? Value(LogicalType::DOUBLE) : Value::DOUBLE(confidence.get<double>()));
-    fields.emplace_back(Identifier("probabilities"), std::move(probabilities));
+    fields.emplace_back(Identifier("confidence"), std::move(extras.first));
+    fields.emplace_back(Identifier("probabilities"), std::move(extras.second));
     fields.emplace_back(Identifier("model"), Value(model));
     return Value::STRUCT(std::move(fields));
 }
@@ -258,6 +266,7 @@ static const char *FunctionName(Mode mode) {
     case Mode::Choice: return "decision_choice";
     case Mode::Score: return "decision_score";
     case Mode::Answers: return "decision_answers";
+    case Mode::AnswersDetail: return "decision_answers_detail";
     case Mode::ChoiceDetail: return "decision_choice_detail";
     case Mode::ScoreDetail: return "decision_score_detail";
     }
@@ -280,6 +289,10 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
         ErrorLog *log = keep ? &GetErrorLog(state.GetContext()) : nullptr;
         if (log) log->Start();
         auto function = FunctionName(MODE);
+        // decision_answers: the question list parsed and checked at bind, the same for every row.
+        optional_ptr<AnswersBindData> bound;
+        constexpr bool ANSWERS = MODE == Mode::Answers || MODE == Mode::AnswersDetail;
+        if (ANSWERS) bound = &state.expr.Cast<BoundFunctionExpression>().BindInfo()->Cast<AnswersBindData>();
         // Rows that failed their own checks, by (input, question, message); recorded once per key.
         std::map<std::tuple<string, string, string>, vector<idx_t>> invalid;
         uint64_t failing = 0, invalid_rows = 0; // rows that failed before sending: in all, and by their own checks
@@ -303,36 +316,34 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
             for (idx_t col = 0; col < args.ColumnCount(); ++col) if (args.data[col].GetValue(row).IsNull()) missing = true;
             if (missing) { result.SetValue(row, Value()); continue; }
             auto input = args.data[0].GetValue(row).ToString();
+            if (ANSWERS) {
+                pending.push_back({row, input, Json(), 0.5, {}, bound->text}); // every row asks bound->questions
+                continue;
+            }
             auto instructions = args.data[1].GetValue(row).ToString();
             try {
-                Json questions;
-                if (MODE == Mode::Answers) {
-                    questions = Json::parse(instructions);
-                    if (keep) decide::CheckQuestions(questions); // 'fail' mode reports these when sending, as before
-                } else {
-                    Json labels = nullptr, descriptions = nullptr;
-                    if (MODE == Mode::Choice || MODE == Mode::Score || MODE == Mode::ChoiceDetail || MODE == Mode::ScoreDetail) {
-                        labels = Json::array();
-                        auto options = args.data[2].GetValue(row);
-                        if (args.data[2].GetType().id() == LogicalTypeId::MAP) {
-                            descriptions = Json::array();
-                            for (const auto &entry : MapValue::GetChildren(options)) {
-                                auto &kv = StructValue::GetChildren(entry);
-                                if (kv[0].IsNull()) throw std::runtime_error("NULL option is not allowed");
-                                labels.push_back(kv[0].ToString());
-                                descriptions.push_back(kv[1].IsNull() ? Json(nullptr) : Json(kv[1].ToString()));
-                            }
-                        } else {
-                            for (const auto &label : ListValue::GetChildren(options)) {
-                                if (label.IsNull()) throw std::runtime_error("NULL option is not allowed");
-                                labels.push_back(label.ToString());
-                            }
+                Json labels = nullptr, descriptions = nullptr;
+                if (MODE == Mode::Choice || MODE == Mode::Score || MODE == Mode::ChoiceDetail || MODE == Mode::ScoreDetail) {
+                    labels = Json::array();
+                    auto options = args.data[2].GetValue(row);
+                    if (args.data[2].GetType().id() == LogicalTypeId::MAP) {
+                        descriptions = Json::array();
+                        for (const auto &entry : MapValue::GetChildren(options)) {
+                            auto &kv = StructValue::GetChildren(entry);
+                            if (kv[0].IsNull()) throw std::runtime_error("NULL option is not allowed");
+                            labels.push_back(kv[0].ToString());
+                            descriptions.push_back(kv[1].IsNull() ? Json(nullptr) : Json(kv[1].ToString()));
+                        }
+                    } else {
+                        for (const auto &label : ListValue::GetChildren(options)) {
+                            if (label.IsNull()) throw std::runtime_error("NULL option is not allowed");
+                            labels.push_back(label.ToString());
                         }
                     }
-                    auto type = MODE == Mode::Choice || MODE == Mode::ChoiceDetail ? "choice"
-                                : MODE == Mode::Score || MODE == Mode::ScoreDetail ? "score" : "predicate";
-                    questions = Json::array({decide::Question(type, instructions, labels, descriptions)});
                 }
+                auto type = MODE == Mode::Choice || MODE == Mode::ChoiceDetail ? "choice"
+                            : MODE == Mode::Score || MODE == Mode::ScoreDetail ? "score" : "predicate";
+                auto questions = Json::array({decide::Question(type, instructions, labels, descriptions)});
                 double threshold = 0.5;
                 if (MODE == Mode::Predicate && args.ColumnCount() == 3) {
                     threshold = args.data[2].GetValue(row).GetValue<double>();
@@ -359,14 +370,15 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
             for (const auto &row : pending) result.SetValue(row.row, Value());
         };
         // Check provider limits for every row before any paid request is sent.
-        if (!keep) for (const auto &row : pending) decide::CheckLimits(config.Spec(), row.questions);
-        else {
+        if (ANSWERS) {
+            // BindAnswers checked the list.
+        } else if (!keep) {
+            for (const auto &row : pending) decide::CheckLimits(config.Spec(), row.questions);
+        } else {
             vector<PendingRow> valid;
             for (auto &row : pending) {
                 try {
                     decide::CheckLimits(config.Spec(), row.questions);
-                    // A question list the provider's format cannot encode fails here, not when sending.
-                    if (MODE == Mode::Answers) config.provider->wire->Encode(config.Model(), string(), row.questions);
                     valid.push_back(std::move(row));
                 } catch (const Exception &) { throw;
                 } catch (const std::bad_alloc &) { throw;
@@ -376,17 +388,17 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
             record_invalid();
             if (pending.empty()) return count_failures();
         }
-        if (MODE == Mode::Answers) {
+        if (ANSWERS) {
             // Preserve user-defined names and shared-input semantics for explicit questions.
-            // Identical (input, questions) rows in the chunk are evaluated once: later ones are
-            // copies of the first, which makes the request.
-            std::map<std::pair<string, string>, PendingRow *> first;
+            // Identical inputs in the chunk are evaluated once (the list is the same for every
+            // row): later ones are copies of the first, which makes the request.
+            std::map<string, PendingRow *> first;
             vector<Request> requests;
             vector<PendingRow *> heads;
             for (auto &row : pending) {
-                auto inserted = first.emplace(std::make_pair(row.input, row.questions.dump()), &row);
+                auto inserted = first.emplace(row.input, &row);
                 if (!inserted.second) { inserted.first->second->copies.push_back(&row); continue; }
-                requests.push_back({&row.input, &row.questions});
+                requests.push_back({&row.input, &bound->questions});
                 heads.push_back(&row);
             }
             if (dry) {
@@ -394,11 +406,13 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
                 for (const auto &r : requests) bytes.push_back(config.provider->wire->Encode(config.Model(), *r.input, *r.questions).dump().size());
                 return count(requests.size(), bytes);
             }
-            auto outcomes = EvaluateAll(state.GetContext(), config, requests, log);
+            AnswerCheck check;
+            if (bound->detail) check = [&](const Json &answers, const Json &questions) { CheckAnswersDetail(answers, questions); };
+            auto outcomes = EvaluateAll(state.GetContext(), config, requests, log, check);
             for (idx_t i = 0; i < heads.size(); ++i) {
                 const auto &outcome = outcomes[i];
                 if (outcome.error) { Fail(*log, result, function, *heads[i], *outcome.error); continue; }
-                Value answers(outcome.answers.dump());
+                auto answers = AnswersValue(bound->questions, outcome.answers, outcome.model, bound->detail);
                 result.SetValue(heads[i]->row, answers);
                 for (const auto *copy : heads[i]->copies) result.SetValue(copy->row, answers);
             }
@@ -554,7 +568,13 @@ static void LoadInternal(ExtensionLoader &loader) {
     addOptions("decision_score", LogicalType::DOUBLE, Execute<Mode::Score>);
     addOptions("decision_choice_detail", DetailType(true), Execute<Mode::ChoiceDetail>);
     addOptions("decision_score_detail", DetailType(false), Execute<Mode::ScoreDetail>);
-    add("decision_answers", {LogicalType::ANY, LogicalType::VARCHAR}, LogicalType::VARCHAR, Execute<Mode::Answers>);
+    // The result type comes from the question list, so BindAnswers sets it.
+    auto answers = make("decision_answers", {LogicalType::ANY, LogicalType::VARCHAR}, LogicalType::ANY, Execute<Mode::Answers>);
+    answers.SetBindCallback(BindAnswers);
+    loader.RegisterFunction(answers);
+    auto detail = make("decision_answers_detail", {LogicalType::ANY, LogicalType::VARCHAR}, LogicalType::ANY, Execute<Mode::AnswersDetail>);
+    detail.SetBindCallback(BindAnswers);
+    loader.RegisterFunction(detail);
     loader.RegisterFunction(TableFunction("decision_providers", {}, ProvidersScan, ProvidersBind, ProvidersInit));
     RegisterDryRun(loader);
     RegisterEvaluateFunctions(loader);
