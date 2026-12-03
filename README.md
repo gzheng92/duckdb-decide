@@ -22,10 +22,10 @@ TypeSafe Jev, provider files, `decision_providers()`, and per-provider secret
 scopes need extension 0.2.1 or later. `decision_choice_detail`,
 `decision_score_detail`, `decisions_concurrency`, and per-provider request limits
 need 0.2.2 or later. `decision_dry_run`, option descriptions as a `MAP`, the
-`decision_eval_*` evaluation functions, `decisions_on_error`, and
-`decision_errors()` need 0.2.3 or later. `decision_answers_detail` and the typed
-`decision_answers`, which returns a STRUCT instead of JSON text, need 0.3.0 or
-later; see [Upgrading from 0.2](#several-questions-at-once). Check your installed version with
+`decision_eval_*` evaluation functions, `decisions_on_error`,
+`decision_errors()`, `decision_answers_detail`, and the typed `decision_answers`,
+which returns a STRUCT instead of JSON text, need 0.3.0 or later; see
+[Upgrading from 0.2](#several-questions-at-once). Check your installed version with
 `SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'decide';`
 and run `UPDATE EXTENSIONS (decide);` to pick up the latest community build.
 
@@ -521,7 +521,7 @@ keeps `exact` true.
   `requests`, and the byte counts. With `'fail'` such a row is an error, as in a
   real run. A dry run never changes your `decision_errors()` log.
 
-> **Version note:** added in 0.2.3.
+> **Version note:** added in 0.3.0.
 
 ### When some rows fail
 
@@ -602,7 +602,7 @@ failed distinct input, with no size limit.
 DuckDB's `TRY(...)` is not recommended here. It re-sends a failed batch one row at
 a time, which costs more, and it returns NULL with no reason.
 
-> **Version note:** added in 0.2.3.
+> **Version note:** added in 0.3.0.
 
 ## Evaluating against labels
 

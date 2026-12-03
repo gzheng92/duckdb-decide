@@ -27,7 +27,7 @@ DuckDB submodule, `.gitmodules`, or workflow pins disagree with that file.
    `extension_config.cmake` and `version` in `community/description.yml` within the
    branch's series. Patch for fixes and additions (`0.3.0` → `0.3.1`). Bump the
    minor version when starting a new DuckDB line, or when a change breaks existing
-   queries (`0.2.3` → `0.3.0`, which changed `decision_answers` to return a STRUCT);
+   queries (`0.2.2` → `0.3.0`, which changed `decision_answers` to return a STRUCT);
    in either case also set `SERIES` in `release.env`.
 3. Push, and wait for `Build and test` and `Community distribution compatibility`
    to pass on that commit.
