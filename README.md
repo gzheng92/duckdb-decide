@@ -21,8 +21,8 @@ provider credentials before evaluating rows; see [Setting API keys](#setting-api
 TypeSafe Jev, provider files, `decision_providers()`, and per-provider secret
 scopes need extension 0.2.1 or later. `decision_choice_detail`,
 `decision_score_detail`, `decisions_concurrency`, and per-provider request limits
-need 0.2.2 or later. `decision_dry_run` and option descriptions as a `MAP` need
-0.2.3 or later. Check your installed version with
+need 0.2.2 or later. `decision_dry_run`, option descriptions as a `MAP`, and the
+`decision_eval_*` evaluation functions need 0.2.3 or later. Check your installed version with
 `SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'decide';`
 and run `UPDATE EXTENSIONS (decide);` to pick up the latest community build.
 
@@ -248,6 +248,9 @@ small C++ class registered in `WireFormats()` in `src/include/providers.hpp`.
 | `decision_score_detail(input, question, ordered_labels \| MAP(label, description))` | STRUCT(score, confidence, probabilities, model) |
 | `decision_answers(input, questions_json)` | VARCHAR containing the answers JSON array |
 | `decision_dry_run(query[, price_per_million_tokens := ..., seconds_per_request := ...])` | Table with one row: what `query` would send; see [Dry run](#dry-run) |
+| `decision_eval_binary(label, prob[, threshold])` | STRUCT(n, positives, best_threshold, threshold, agreement, kappa, precision, recall, calibration); `prob` may be a BOOLEAN |
+| `decision_eval_choice(label, choice, labels[, confidence])` | STRUCT(n, agreement, kappa, per_label, confusion, routing) |
+| `decision_eval_score(label, score, levels)` | STRUCT(n, exact_agreement, within_one, mean_abs_error, weighted_kappa, confusion) |
 
 ```sql
 SELECT decision_choice(body, 'Which team?',
@@ -426,12 +429,156 @@ keeps `exact` true.
 
 > **Version note:** added in 0.2.3.
 
+## Evaluating against labels
+
+A model that disagrees with a person might need better inputs, a different
+question, or a different model. The `decision_eval_*` aggregates help you tell
+which. Give them answers you saved earlier next to human labels. They report
+how well the model agrees, so you can check whether the inputs are enough for
+the model to match a person, and compare setups (description alone, description
+plus other columns, question wording, model) side by side with `GROUP BY`. They
+make no API calls and cost nothing to run.
+
+First save the answers, one row per item and setup, next to the human label.
+Here `firm_preds` has `variant`, `human_green` (BOOLEAN) and `prob` (the saved
+`decision_prob` result):
+
+```sql
+-- One row per setup, scored at the same fixed cutoff so the variants are comparable.
+SELECT variant, e.n, e.kappa, e.agreement, e.precision, e.recall
+FROM (SELECT variant, decision_eval_binary(human_green, prob, 0.5) AS e FROM firm_preds GROUP BY variant);
+```
+
+`decision_eval_binary` returns one STRUCT per group. With a third argument, as
+above, `agreement`, `kappa`, `precision`, and `recall` are measured at that
+cutoff, which is what you want when comparing setups. Without it they are
+measured at `best_threshold`, the cutoff with the most agreement on these same
+rows. Treat `best_threshold` as a suggested cutoff for `decision()`, not as a
+fair score for comparing variants: it is chosen and scored on the same rows, so
+it is optimistic.
+
+The rule is exact. A row with `prob >= t` counts as yes, so every cutoff between
+two neighbouring predicted probabilities gives the same answers. Among those
+ranges with the highest agreement, the one whose midpoint is closest to 0.5 (the
+default of `decision`) wins, then the lower one, and `best_threshold` is that
+range's midpoint, which leaves the most room on both sides for new scores. For
+rows (0.1, no) and (0.9, yes), any cutoff above 0.1 and up to 0.9 agrees fully,
+so `best_threshold` is 0.5. The lowest range starts at 0 and the
+predict-nothing range ends at 1. If the best cutoff predicts nothing positive, `kappa`
+is 0 and `precision` is NULL, so with imbalanced labels do not rank variants
+that way. If you saved `decision()` results, pass the BOOLEAN instead of the
+probability; then there is no threshold or calibration.
+
+`best_threshold` is stored exactly, so a midpoint can print with floating-point
+noise, such as `0.30000000000000004` for the range (0.2, 0.4]. Round it where
+you display it, and pass the exact value on to `decision()`:
+
+```sql
+SELECT variant, round(e.best_threshold, 3) AS best_threshold, e.agreement
+FROM (SELECT variant, decision_eval_binary(human_green, prob) AS e FROM firm_preds GROUP BY variant);
+```
+
+`calibration` is a list of ten bins over [0, 1] showing whether a stated
+probability means what it says. Compare `mean_prediction` with `positive_rate`
+in each bin; empty bins are left out:
+
+```sql
+SELECT variant, c.*
+FROM (SELECT variant, unnest(decision_eval_binary(human_green, prob).calibration) AS c
+      FROM firm_preds GROUP BY variant);
+```
+
+For categories, pass the same list you gave `decision_choice`. If you saved
+`decision_choice_detail` results, pass `r.confidence` too to see how agreement
+changes as you route only the confident rows to automation:
+
+```sql
+-- tickets_preds has human_team (VARCHAR) and r, a saved decision_choice_detail result.
+SELECT e.n, e.agreement, e.kappa, e.per_label, e.confusion
+FROM (SELECT decision_eval_choice(human_team, r.choice, ['support', 'billing', 'shipping']) AS e
+      FROM tickets_preds);
+
+-- Agreement among the rows at or above each confidence cutoff.
+SELECT m.min_confidence, m.coverage, m.agreement
+FROM (SELECT unnest(decision_eval_choice(human_team, r.choice,
+                    ['support', 'billing', 'shipping'], r.confidence).routing) AS m
+      FROM tickets_preds);
+```
+
+`routing` has one row per cutoff 0.0, 0.1, ..., 0.9. `coverage` is the share of
+rows at or above the cutoff, and `agreement` is measured on those rows. Read down
+the table and pick the lowest `min_confidence` whose agreement you accept, then
+use that value as the `'auto'` cutoff (the `r.confidence >= 0.8` test) in the
+routing example above.
+
+For ordered levels, pass the same list you gave `decision_score` and the saved
+score. The model's level is the score rounded to the nearest index, with halves
+rounding up:
+
+```sql
+SELECT e.n, e.exact_agreement, e.within_one, e.mean_abs_error, e.weighted_kappa
+FROM (SELECT decision_eval_score(human_severity, score, ['cosmetic', 'workaround', 'blocked']) AS e
+      FROM severity_preds);
+```
+
+`within_one` counts levels that differ by at most one, `mean_abs_error` uses the
+unrounded score, and `weighted_kappa` penalizes larger misses more.
+
+**Reading kappa.** Plain agreement flatters a model when one class is common: a
+model that always says "no" agrees with people on 90% of rows when 90% are "no".
+Cohen's kappa corrects for the agreement that chance alone would give. 0 means no
+better than chance, 1 means perfect agreement, and below 0 means worse than
+chance. As a rough guide only, Landis and Koch (1977) call 0.00 to 0.20 slight,
+0.21 to 0.40 fair, 0.41 to 0.60 moderate, 0.61 to 0.80 substantial, and above
+0.80 almost perfect; below 0 is worse than chance. The bands are conventions, not tests; judge by what an error
+costs you. `weighted_kappa` is the same idea for ordered levels, with partial
+credit for near misses. Kappa is NULL when it is undefined, for example when
+the human labels use only one class. Precision is likewise NULL when nothing was predicted positive.
+
+**Rules to know.**
+
+- `threshold`, `labels`, and `levels` must be constants (not a column or a `$1`
+  parameter), and they are checked when the query is planned. `threshold` must
+  be in [0, 1]; `labels` must be nonempty and unique; `levels` must be unique
+  and have at least 2.
+- Rows with any NULL argument are skipped, and a group with no usable rows
+  returns NULL. A NaN is an error. A probability, confidence, or score out of
+  range is an error.
+- Labels must match the option list exactly, for both the human label and the
+  model's answer. A value that is not in the list is an error that names it, such
+  as `Label 'Energy ' is not one of the labels`, so a typo cannot pass for a model
+  mistake. Normalize human labels first, for example with `lower(trim(label))`,
+  or map them through a correction table:
+
+```sql
+SELECT decision_eval_choice(lower(trim(human_sector)), r.choice, ['energy', 'transportation', 'other'])
+FROM patents_preds;
+```
+
+**Comparing batch sizes.** The [Execution and limits](#execution-and-limits)
+section advises checking a larger `decisions_batch_size` against batch size 1. To do it, answer each item twice,
+store both as variants, and compare. This makes two full runs, and you pay for
+both:
+
+```sql
+SET decisions_batch_size = 1;
+CREATE TABLE firm_preds AS
+  SELECT 'batch 1' AS variant, human_green, decision_prob(description, 'Is this firm green?') AS prob FROM firms;
+RESET decisions_batch_size;  -- back to the default of 20
+INSERT INTO firm_preds
+  SELECT 'batch 20', human_green, decision_prob(description, 'Is this firm green?') FROM firms;
+
+SELECT variant, e.n, e.kappa, e.agreement
+FROM (SELECT variant, decision_eval_binary(human_green, prob, 0.5) AS e FROM firm_preds GROUP BY variant);
+```
+
 ## Tests
 
 ```sh
 DUCKDB_CLI=/opt/homebrew/bin/duckdb python3 test/integration.py
 c++ -std=c++17 -Isrc/include -Ithird_party test/providers_test.cpp -o providers_test
 ./providers_test providers/*.json
+c++ -std=c++17 -Wall -Isrc/include test/evaluate_test.cpp -o evaluate_test && ./evaluate_test
 ```
 
 Tests use a loopback mock service, replace the API key with a dummy credential,
