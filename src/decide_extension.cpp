@@ -236,6 +236,7 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
         if (pending.empty()) return;
         auto config = Configuration(state.GetContext(), dry != nullptr);
         auto count = [&](uint64_t rows_sent, const vector<uint64_t> &bytes) {
+            decide::ValidateEndpoint(config);
             decide::ValidateModel(config);
             Concurrency(state.GetContext());
             dry->Record(pending.size(), rows_sent, bytes);

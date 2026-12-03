@@ -54,15 +54,18 @@ inline void ValidateModel(const Config &c) {
     }
     if (!SafeModelId(model, s.url.find("{model}") != std::string::npos)) throw std::runtime_error("Invalid decisions_model '" + model + "'");
 }
+// The endpoint checks, which need no key: a dry run makes them too.
+inline void ValidateEndpoint(const Config &c) {
+    if (c.endpoint.empty()) return;
+    if (c.endpoint.rfind("http://127.0.0.1:", 0) != 0) throw std::runtime_error("Endpoint must be the provider's default or a loopback mock server");
+    auto start = c.endpoint.find("://") + 3;
+    auto end = c.endpoint.find('/', start);
+    if (c.endpoint.substr(start, end - start).find('@') != std::string::npos) throw std::runtime_error("Invalid endpoint authority");
+}
 inline void Validate(const Config &c) {
     const auto &s = c.Spec();
     // The endpoint is checked first: it decides where the key would be sent.
-    if (!c.endpoint.empty()) {
-        if (c.endpoint.rfind("http://127.0.0.1:", 0) != 0) throw std::runtime_error("Endpoint must be the provider's default or a loopback mock server");
-        auto start = c.endpoint.find("://") + 3;
-        auto end = c.endpoint.find('/', start);
-        if (c.endpoint.substr(start, end - start).find('@') != std::string::npos) throw std::runtime_error("Invalid endpoint authority");
-    }
+    ValidateEndpoint(c);
     if (c.key.empty()) throw std::runtime_error("Create a decisions secret or set " + s.key_env);
     if (c.key.find_first_of("\r\n") != std::string::npos) throw std::runtime_error("Invalid API key");
     ValidateModel(c);

@@ -8,13 +8,18 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_lambda_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <functional>
+#include <thread>
 namespace duckdb {
 // The result columns, in order; Row fills them in the same order.
 static const vector<std::pair<const char *, LogicalType>> &Columns() {
@@ -58,17 +63,6 @@ static bool IsDecide(const Expression &expr) {
     const auto &names = DecideFunctionNames();
     return std::find(names.begin(), names.end(), name) != names.end();
 }
-static bool HasDecide(const Expression &expr) {
-    bool found = IsDecide(expr);
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { found = found || HasDecide(child); });
-    return found;
-}
-static bool OperatorHasDecide(LogicalOperator &op) {
-    bool found = false;
-    LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { found = found || HasDecide(**expr); });
-    for (auto &child : op.children) found = found || OperatorHasDecide(*child);
-    return found;
-}
 // Which output columns of a projection's child carry a decide result.
 struct Tainted {
     const LogicalProjection *child = nullptr; // the projection below, or nullptr when the child holds no decide call
@@ -88,15 +82,40 @@ struct Tainted {
         return index >= columns.size() || columns[index]; // an index out of range errs toward inexact
     }
 };
+// Calls fn on each child of expr, with the Tainted that applies to it. ExpressionIterator skips a
+// lambda's body and captures; the body's references index the lambda's own input, so none is tainted.
+static void ForEachChild(const Expression &expr, const Tainted &tainted, const std::function<void(const Expression &, const Tainted &)> &fn) {
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { fn(child, tainted); });
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_LAMBDA) return;
+    const auto &lambda = expr.Cast<BoundLambdaExpression>();
+    for (const auto &capture : lambda.Captures()) fn(*capture, tainted);
+    if (lambda.LambdaExpr()) fn(*lambda.LambdaExpr(), Tainted());
+}
+static bool HasDecide(const Expression &expr) {
+    bool found = IsDecide(expr);
+    ForEachChild(expr, Tainted(), [&](const Expression &child, const Tainted &) { found = found || HasDecide(child); });
+    return found;
+}
+static bool OperatorHasDecide(LogicalOperator &op) {
+    bool found = false;
+    LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { found = found || HasDecide(**expr); });
+    for (auto &child : op.children) found = found || OperatorHasDecide(*child);
+    return found;
+}
 // Decide calls in expr, plus references to columns that carry a decide result.
 static idx_t Occurrences(const Expression &expr, const Tainted &tainted) {
     idx_t count = IsDecide(expr) || tainted.Has(expr) ? 1 : 0;
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { count += Occurrences(child, tainted); });
+    ForEachChild(expr, tainted, [&](const Expression &child, const Tainted &t) { count += Occurrences(child, t); });
     return count;
 }
 // Expressions that may skip some of their children, so one decide result can decide whether another runs.
+// A function taking a lambda, such as list_filter or list_transform, runs the lambda per list element.
 static bool ShortCircuits(const Expression &expr) {
     auto kind = expr.GetExpressionClass();
+    if (kind == ExpressionClass::BOUND_FUNCTION) {
+        for (const auto &child : expr.Cast<BoundFunctionExpression>().GetChildren())
+            if (child->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) return true;
+    }
     return kind == ExpressionClass::BOUND_CASE || kind == ExpressionClass::BOUND_CONJUNCTION ||
            (kind == ExpressionClass::BOUND_OPERATOR && expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE);
 }
@@ -105,8 +124,8 @@ static bool ShortCircuits(const Expression &expr) {
 static bool InexactInProjection(const Expression &expr, const Tainted &tainted) {
     if (ShortCircuits(expr) && Occurrences(expr, tainted) >= 2) return true;
     bool found = false;
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-        found = found || (IsDecide(expr) ? Occurrences(child, tainted) > 0 : InexactInProjection(child, tainted));
+    ForEachChild(expr, tainted, [&](const Expression &child, const Tainted &t) {
+        found = found || (IsDecide(expr) ? Occurrences(child, t) > 0 : InexactInProjection(child, t));
     });
     return found;
 }
@@ -163,34 +182,94 @@ static unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindIn
     }
     return std::move(data);
 }
+// Whether the caller's query was interrupted or ran past max_execution_time.
+static bool Stopped(const ClientContext &context) {
+    try {
+        context.BlockingInterruptCheck();
+        return false;
+    } catch (const InterruptException &) {
+        return true;
+    }
+}
+// While alive, passes an interrupt of the caller's query on to the internal connection: the caller's
+// Ctrl-C reaches only the caller's own context. It interrupts again on every poll, because each new
+// query on the connection clears its interrupt flag.
+class InterruptWatcher {
+public:
+    InterruptWatcher(const ClientContext &caller, Connection &con) : caller(caller), thread([this, &con] { Watch(con); }) {}
+    ~InterruptWatcher() {
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            done = true;
+        }
+        wake.notify_one();
+        thread.join();
+    }
+    // Throws the caller's InterruptException once the caller was interrupted.
+    void Check() const {
+        if (!Stopped(caller)) return;
+        caller.BlockingInterruptCheck();
+        throw InterruptException();
+    }
+private:
+    void Watch(Connection &con) {
+        std::unique_lock<std::mutex> guard(lock);
+        while (!done) {
+            if (Stopped(caller)) con.Interrupt();
+            wake.wait_for(guard, std::chrono::milliseconds(50));
+        }
+    }
+    const ClientContext &caller;
+    std::mutex lock;
+    std::condition_variable wake;
+    bool done = false;
+    std::thread thread; // last, so it starts after the members it reads
+};
+// Rethrows an error from the internal connection. Its location is an offset into the inner query,
+// so it is dropped rather than shown under the caller's SQL.
+[[noreturn]] static void ThrowInner(const ErrorData &error) {
+    if (error.Type() == ExceptionType::INTERNAL || !error.ExtraInfo().count("position")) error.Throw();
+    ErrorData(error.Type(), error.RawMessage()).Throw();
+}
 // Runs the query once on an internal connection whose decide functions count instead of sending.
 static unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
     const auto &bound = input.bind_data->Cast<DryRunData>();
     const auto &query = bound.query;
     Connection con(*context.db);
+    InterruptWatcher watcher(context, con);
+    // An interrupt of the caller's query takes precedence over the error it caused inside.
+    auto fail = [&](const ErrorData &error) {
+        watcher.Check();
+        ThrowInner(error);
+    };
     auto run = [&](const string &sql) {
         auto result = con.Query(sql);
-        if (result->HasError()) result->ThrowError();
+        if (result->HasError()) fail(result->GetErrorObject());
     };
-    // Resolve the provider and tables the way the caller's session would.
+    // Resolve the provider and tables the way the caller's session would. USE comes first, because
+    // it resets search_path. An empty catalog means the default database, the same for every connection.
+    const auto &current = ClientData::Get(context).catalog_search_path->GetDefault();
+    auto catalog = current.GetCatalog().empty() ? string() : SQLIdentifier::ToString(current.GetCatalog()) + ".";
+    run("USE " + catalog + SQLIdentifier::ToString(current.GetSchema()));
     for (auto name : {"decisions_provider", "decisions_model", "decisions_batch_size", "decisions_concurrency", "decisions_endpoint", "search_path"}) {
         Value value;
         if (context.TryGetCurrentSetting(name, value)) run(string("SET SESSION ") + name + " = " + value.ToSQLString());
     }
-    // An empty catalog means the default database, which is the same for every connection.
-    const auto &current = ClientData::Get(context).catalog_search_path->GetDefault();
-    auto catalog = current.GetCatalog().empty() ? string() : SQLIdentifier::ToString(current.GetCatalog()) + ".";
-    run("USE " + catalog + SQLIdentifier::ToString(current.GetSchema()));
     // Planning binds and optimizes the query but runs nothing.
-    bool exact = ExactCounts(*con.ExtractPlan(query));
+    bool exact = false;
+    try {
+        exact = ExactCounts(*con.ExtractPlan(query));
+    } catch (const std::exception &e) { fail(ErrorData(e)); }
     auto state = make_shared_ptr<DryRunState>();
     con.context->registered_state->Insert(DryRunState::KEY, state);
     // Drain the result without keeping it: its rows hold NULL in place of every decision.
+    watcher.Check();
     auto submitted = con.Submit(query);
-    if (submitted->HasError()) submitted->ThrowError();
+    if (submitted->HasError()) fail(submitted->GetErrorObject());
     QueryResultStream<> stream(std::move(submitted));
     while (stream.Fetch()) {}
-    if (stream.HasError()) stream.GetErrorObject().Throw();
+    if (stream.HasError()) fail(stream.GetErrorObject());
+    watcher.Check();
     auto result = make_uniq<DryRunResult>();
     try {
         Value concurrency, threads;

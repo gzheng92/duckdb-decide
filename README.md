@@ -400,9 +400,13 @@ or subquery, later steps see NULL where a real run sees an answer, so `exact` is
 false and the counts are a lower bound. For example,
 `WHERE decision(a, ...) AND decision(b, ...)` counts no calls for the second
 function. Two decide results combined in CASE, COALESCE, AND, or OR also give
-`exact = false`, because one can decide whether the other runs. A decide result
-that only reaches the output columns, even inside a cast or a CASE with no other
-decide result, keeps `exact` true.
+`exact = false`, because one can decide whether the other runs; so do two decide
+calls in the lambdas of a list function such as `list_filter`. A sort, LIMIT, or
+set operation such as UNION over the results also gives `exact = false`, even
+when the decide results are not part of the sort: the check accepts decide calls
+only in the final projections of the query. A decide result that only reaches
+the output columns, even inside a cast or a CASE with no other decide result,
+keeps `exact` true.
 
 - The whole query runs, including reading all of its input, so a dry run is free
   but not instant.
