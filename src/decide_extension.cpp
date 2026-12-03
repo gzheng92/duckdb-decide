@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <exception>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -67,20 +68,34 @@ static LogicalType DetailType(bool choice) {
 }
 // The answer with its confidence and its probability for each option (scores are keyed by
 // level label, in level order), plus the model that answered. Missing fields are NULL.
-static Value DetailValue(bool choice, const Json &question, const Json &answer, const string &model) {
+// Distribution keys for a detail question: choice values, or level indexes as strings. labels,
+// when given, receives the matching display labels.
+static vector<string> DetailKeys(bool choice, const Json &question, vector<Value> *labels = nullptr) {
     vector<string> keys;
-    vector<Value> labels;
     if (choice) {
         for (const auto &option : question["choices"]) {
             keys.push_back(option["value"].get<string>());
-            labels.emplace_back(keys.back());
+            if (labels) labels->emplace_back(keys.back());
         }
     } else {
         for (const auto &level : question["levels"]) {
             keys.push_back(std::to_string(keys.size()));
-            labels.emplace_back(level["label"].get<string>());
+            if (labels) labels->emplace_back(level["label"].get<string>());
         }
     }
+    return keys;
+}
+// Throws when an answer's distribution or confidence is malformed; refusals have neither.
+static void CheckDetail(bool choice, const Json &answers, const Json &questions) {
+    for (size_t i = 0; i < answers.size(); ++i) {
+        if (answers[i]["type"] == "refusal") continue;
+        decide::Distribution(answers[i], DetailKeys(choice, questions[i]));
+        decide::Confidence(answers[i]);
+    }
+}
+static Value DetailValue(bool choice, const Json &question, const Json &answer, const string &model) {
+    vector<Value> labels;
+    auto keys = DetailKeys(choice, question, &labels);
     auto distribution = decide::Distribution(answer, keys);
     auto confidence = decide::Confidence(answer);
     auto map_type = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::DOUBLE);
@@ -174,8 +189,11 @@ static uint64_t Concurrency(ClientContext &context) {
 // requests and aborts the ones in flight; that first error is the one reported. With a log
 // ('null' mode) a non-fatal DecisionError becomes that request's outcome and the others go on,
 // until the log's cutoff stops sending; a fatal error, an interrupt, or any other exception still
-// stops everything and is reported.
-static vector<Outcome> EvaluateAll(ClientContext &context, const decide::Config &config, const vector<Request> &requests, ErrorLog *log) {
+// stops everything and is reported. check, when given, validates a response's answers against its
+// questions; whatever it throws makes the request a bad answer.
+using AnswerCheck = std::function<void(const Json &answers, const Json &questions)>;
+static vector<Outcome> EvaluateAll(ClientContext &context, const decide::Config &config, const vector<Request> &requests, ErrorLog *log,
+                                   const AnswerCheck &check = nullptr) {
     auto limit = Concurrency(context);
     decide::InitHttp();
     vector<Outcome> outcomes(requests.size());
@@ -200,6 +218,12 @@ static vector<Outcome> EvaluateAll(ClientContext &context, const decide::Config 
             }
             try {
                 outcome.answers = decide::Evaluate(config, *requests[i].input, *requests[i].questions, cancelled, &outcome.model);
+                if (check) {
+                    try {
+                        check(outcome.answers, *requests[i].questions);
+                    } catch (const std::bad_alloc &) { throw;
+                    } catch (const std::exception &e) { throw decide::DecisionError(decide::ErrorKind::BadAnswer, e.what()); }
+                }
                 if (log) log->RequestSucceeded();
             } catch (const decide::DecisionError &e) {
                 if (!log || e.kind == decide::ErrorKind::Fatal) return stop();
@@ -400,7 +424,10 @@ template <Mode MODE> static void Execute(DataChunk &args, ExpressionState &state
         }
         vector<Request> requests;
         for (const auto &batch : batches) requests.push_back({&batch.input, &batch.questions});
-        auto outcomes = EvaluateAll(state.GetContext(), config, requests, log);
+        AnswerCheck check;
+        if (MODE == Mode::ChoiceDetail || MODE == Mode::ScoreDetail)
+            check = [](const Json &answers, const Json &questions) { CheckDetail(MODE == Mode::ChoiceDetail, answers, questions); };
+        auto outcomes = EvaluateAll(state.GetContext(), config, requests, log, check);
         for (idx_t b = 0; b < batches.size(); ++b) {
             const auto &batch = batches[b];
             const auto &outcome = outcomes[b];

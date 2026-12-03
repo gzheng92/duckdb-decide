@@ -711,13 +711,21 @@ CREATE SECRET only_jev (TYPE decisions, API_KEY 'jev-key', SCOPE 'decisions://je
     assert len(e) == 20 and {x['kind'] for x in e} == {'bad_answer'} and all('out of range' in x['message'] for x in e)
     # rejected carries the request id; network after retries; a failure does not cancel siblings.
     e = errors("SET decisions_batch_size=1; SELECT decision_prob(x,'Q') FROM (VALUES ('reject 1'), ('slow-down')) t(x)")
-    assert [(x['kind'], x['request_id']) for x in e] == [('rejected', 'req_1'), ('network', None)], e
+    assert sorted((x['kind'], x['request_id'] or '') for x in e) == [('network', ''), ('rejected', 'req_1')], e
     before = len(requests)
     rows = run("SET decisions_batch_size=1; SET decisions_concurrency=2; SELECT decision_prob(x,'Q') AS v FROM (VALUES ('reject 1'), ('sleep 0.5 a'), ('sleep 0.5 b')) t(x)", prefix=null)
     assert len(requests) == before + 3 and sorted(r['v'] for r in rows if r['v'] is not None) == [.8, .8]
     # decision_answers: NULL plus a record holding the question list.
     e = errors(f"SELECT decision_answers('reject 2','{two}')")
     assert e[0]['function'] == 'decision_answers' and e[0]['question'] == two and e[0]['kind'] == 'rejected'
+    # Malformed detail probabilities or confidence fail their request as bad_answer; a sibling request keeps its answer.
+    for call, bad, text in [("decision_choice_detail(x,'Q',['a','b'])", 'bad-sum', 'do not sum to 1'),
+                            ("decision_score_detail(x,'Q',['a','b','c'])", 'bad-keys', 'Invalid probability distribution'),
+                            ("decision_choice_detail(x,'Q',['a','b'])", 'bad-confidence', 'out of range')]:
+        q = f"SET decisions_batch_size=1; SELECT x, {call} IS NULL AS v FROM (VALUES ('yes'), ('{bad}')) t(x) ORDER BY x"
+        assert [(r['x'], r['v']) for r in run(q, prefix=null)] == [(bad, True), ('yes', False)], bad
+        e = errors(q.replace(' ORDER BY x', ''))
+        assert [(x['input'], x['kind']) for x in e] == [(bad, 'bad_answer')] and text in e[0]['message'], e
     # Still fatal in 'null' mode.
     run("SET decisions_batch_size=1; SELECT decision_prob(x,'Q') FROM (VALUES ('yes'), ('unauthorized')) t(x)", prefix=null, fail='HTTP 401')
     run("SELECT decision_prob('no-quota','Q')", prefix=null, fail='exceeded your current quota')
