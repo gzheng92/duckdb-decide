@@ -6,7 +6,7 @@ one release cannot serve two lines.
 
 | Branch | DuckDB | ci-tools | Versions | GitHub "latest" |
 | --- | --- | --- | --- | --- |
-| `v2.x` | v2.0.0 (LTS) | `v2.0-cyanoptera` | `0.2.*` | yes |
+| `v2.x` | v2.0.0 (LTS) | `v2.0-cyanoptera` | `0.3.*` (earlier `0.2.*`) | yes |
 
 DuckDB versions before 2.0 are no longer supported. The `v1.x` branch (DuckDB
 1.5.6, last release `v0.1.1`) is kept for reference only: don't port fixes to it or
@@ -25,8 +25,10 @@ DuckDB submodule, `.gitmodules`, or workflow pins disagree with that file.
 1. Commit the fix on `v2.x`.
 2. Bump `EXTENSION_VERSION` in
    `extension_config.cmake` and `version` in `community/description.yml` within the
-   branch's series. Patch for fixes (`0.2.0` → `0.2.1`), minor only when starting a
-   new DuckDB line.
+   branch's series. Patch for fixes and additions (`0.3.0` → `0.3.1`). Bump the
+   minor version when starting a new DuckDB line, or when a change breaks existing
+   queries (`0.2.3` → `0.3.0`, which changed `decision_answers` to return a STRUCT);
+   in either case also set `SERIES` in `release.env`.
 3. Push, and wait for `Build and test` and `Community distribution compatibility`
    to pass on that commit.
 4. Release it in one of two ways:
