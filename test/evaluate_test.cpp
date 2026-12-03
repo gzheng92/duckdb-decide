@@ -111,7 +111,7 @@ int main() {
     }
     {
         auto r = EvaluateBinary({1, 0, 1, 0, 1}, {0.3, 0.29999, 1.0, 0.0, 0.1});
-        ExpectNear(r.best_threshold, 0.299995, "edges best_threshold"); // midpoint of (0.29999, 0.3]
+        ExpectNear(r.best_threshold, 0.3, "edges best_threshold"); // midpoint 0.299995 of (0.29999, 0.3], rounded
         ExpectNear(r.agreement, 0.8, "edges agreement");
         ExpectNear(r.kappa, 0.6153846153846154, "edges kappa");
         ExpectNear(r.precision, 1.0, "edges precision");
@@ -141,6 +141,26 @@ int main() {
         auto r = EvaluateBinary({0, 1, 1}, {0.6, 0.8, 0.9});
         ExpectNear(r.best_threshold, 0.7, "above-0.5 best_threshold");
         ExpectNear(r.agreement, 1.0, "above-0.5 agreement");
+    }
+    {
+        // Midpoints are rounded to 3 decimals: (0.2, 0.4] gives 0.3, not 0.30000000000000004.
+        auto r = EvaluateBinary({0, 1}, {0.2, 0.4});
+        Expect(r.best_threshold.has_value() && *r.best_threshold == 0.3, "rounded best_threshold is exactly 0.3");
+    }
+    {
+        // Midpoint 0.11115 of (0.1111, 0.1112]; 0.111 would fall below the range and count 0.1111 as
+        // yes, so a 4th decimal is used.
+        auto r = EvaluateBinary({0, 1}, {0.1111, 0.1112});
+        ExpectNear(r.best_threshold, 0.1112, "narrow-range best_threshold");
+        ExpectNear(r.agreement, 1.0, "narrow-range agreement");
+    }
+    {
+        // Midpoint 0.00005 of (0, 0.0001]: the 3-decimal 0.000 would count the 0 row as yes, which
+        // the lowest range [0, 0] does but this one must not; more decimals keep it above 0.
+        auto r = EvaluateBinary({0, 1}, {0.0, 0.0001});
+        Expect(r.best_threshold.has_value() && *r.best_threshold > 0 && *r.best_threshold <= 0.0001,
+               "zero-score best_threshold stays above 0");
+        ExpectNear(r.agreement, 1.0, "zero-score agreement");
     }
     {
         auto r = EvaluateBinary({0, 1}, {0.1, 0.2}, 0.9);

@@ -464,7 +464,8 @@ default of `decision`) wins, then the lower one, and `best_threshold` is that
 range's midpoint, which leaves the most room on both sides for new scores. For
 rows (0.1, no) and (0.9, yes), any cutoff above 0.1 and up to 0.9 agrees fully,
 so `best_threshold` is 0.5. The lowest range starts at 0 and the
-predict-nothing range ends at 1. If the best cutoff predicts nothing positive, `kappa`
+predict-nothing range ends at 1. `best_threshold` is rounded to 3 decimals,
+or to more when a range is so narrow that rounding would leave it. If the best cutoff predicts nothing positive, `kappa`
 is 0 and `precision` is NULL, so with imbalanced labels do not rank variants
 that way. If you saved `decision()` results, pass the BOOLEAN instead of the
 probability; then there is no threshold or calibration.
