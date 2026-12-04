@@ -11,6 +11,9 @@
 #include "client.hpp"
 #include "dry_run.hpp"
 #include "error_log.hpp"
+#include "function_docs.hpp"
+#include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
+#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "provider_specs.hpp" // generated from providers/*.json at configure time
 #include <atomic>
 #include <cstdlib>
@@ -547,22 +550,24 @@ static void LoadInternal(ExtensionLoader &loader) {
         function.SetStability(FunctionStability::VOLATILE);
         function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
         function.SetFallible(); // HTTP, validation, and refusal errors are user-facing.
-        return function;
+        return Named(std::move(function));
     };
     auto add = [&](const char *name, vector<LogicalType> args, LogicalType output, scalar_function_t fun) {
-        loader.RegisterFunction(make(name, std::move(args), std::move(output), fun));
+        RegisterDocumented<CreateScalarFunctionInfo>(loader, make(name, std::move(args), std::move(output), fun));
     };
-    // A new decide function must also be listed in DecideFunctionNames() (dry_run.cpp).
+    // A new decide function must also be listed in DecideFunctionNames() (dry_run.cpp) and in function_docs.cpp.
     // List and MAP(label, description) overloads; one set, plus an exact SQLNULL overload, so a bare NULL option argument can bind.
     auto addOptions = [&](const char *name, LogicalType output, scalar_function_t fun) {
         ScalarFunctionSet set(name);
         set.AddFunction(make(name, {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR)}, output, fun));
         set.AddFunction(make(name, {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR)}, output, fun));
         set.AddFunction(make(name, {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::SQLNULL}, output, fun)); // exact match for a bare NULL; Execute returns NULL
-        loader.RegisterFunction(set);
+        RegisterDocumented<CreateScalarFunctionInfo>(loader, std::move(set));
     };
-    add("decision", {LogicalType::ANY, LogicalType::VARCHAR}, LogicalType::BOOLEAN, Execute<Mode::Predicate>);
-    loader.AddFunctionOverload(make("decision", {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::DOUBLE}, LogicalType::BOOLEAN, Execute<Mode::Predicate>));
+    ScalarFunctionSet decision("decision");
+    decision.AddFunction(make("decision", {LogicalType::ANY, LogicalType::VARCHAR}, LogicalType::BOOLEAN, Execute<Mode::Predicate>));
+    decision.AddFunction(make("decision", {LogicalType::ANY, LogicalType::VARCHAR, LogicalType::DOUBLE}, LogicalType::BOOLEAN, Execute<Mode::Predicate>));
+    RegisterDocumented<CreateScalarFunctionInfo>(loader, std::move(decision));
     add("decision_prob", {LogicalType::ANY, LogicalType::VARCHAR}, LogicalType::DOUBLE, Execute<Mode::Probability>);
     addOptions("decision_choice", LogicalType::VARCHAR, Execute<Mode::Choice>);
     addOptions("decision_score", LogicalType::DOUBLE, Execute<Mode::Score>);
@@ -571,11 +576,11 @@ static void LoadInternal(ExtensionLoader &loader) {
     // The result type comes from the question list, so BindAnswers sets it.
     auto answers = make("decision_answers", {LogicalType::ANY, LogicalType::VARCHAR}, LogicalType::ANY, Execute<Mode::Answers>);
     answers.SetBindCallback(BindAnswers);
-    loader.RegisterFunction(answers);
+    RegisterDocumented<CreateScalarFunctionInfo>(loader, std::move(answers));
     auto detail = make("decision_answers_detail", {LogicalType::ANY, LogicalType::VARCHAR}, LogicalType::ANY, Execute<Mode::AnswersDetail>);
     detail.SetBindCallback(BindAnswers);
-    loader.RegisterFunction(detail);
-    loader.RegisterFunction(TableFunction("decision_providers", {}, ProvidersScan, ProvidersBind, ProvidersInit));
+    RegisterDocumented<CreateScalarFunctionInfo>(loader, std::move(detail));
+    RegisterDocumented<CreateTableFunctionInfo>(loader, TableFunction("decision_providers", {}, ProvidersScan, ProvidersBind, ProvidersInit));
     RegisterDryRun(loader);
     RegisterEvaluateFunctions(loader);
     RegisterErrorFunctions(loader);

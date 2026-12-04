@@ -1,4 +1,6 @@
 #include "dry_run.hpp"
+#include "function_docs.hpp"
+#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_data.hpp"
@@ -290,6 +292,6 @@ void RegisterDryRun(ExtensionLoader &loader) {
     TableFunction function("decision_dry_run", {LogicalType::VARCHAR}, Scan, Bind, Init);
     function.GetSignature().AddKeywordOnly("price_per_million_tokens", LogicalType::DOUBLE, Value(LogicalType::DOUBLE));
     function.GetSignature().AddKeywordOnly("seconds_per_request", LogicalType::DOUBLE, Value(LogicalType::DOUBLE));
-    loader.RegisterFunction(function);
+    RegisterDocumented<CreateTableFunctionInfo>(loader, Named(std::move(function)));
 }
 }
