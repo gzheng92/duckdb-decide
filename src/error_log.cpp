@@ -1,4 +1,6 @@
 #include "error_log.hpp"
+#include "function_docs.hpp"
+#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/config.hpp"
 namespace duckdb {
@@ -50,6 +52,6 @@ void RegisterErrorFunctions(ExtensionLoader &loader) {
     DBConfig::GetConfig(loader.GetDatabaseInstance()).AddExtensionOption("decisions_on_error",
         "'fail' stops the query at the first failed row; 'null' returns NULL for failed rows and records why in decision_errors()",
         LogicalType::VARCHAR, Value("fail"), CheckOnError);
-    loader.RegisterFunction(TableFunction("decision_errors", {}, ErrorsScan, ErrorsBind, ErrorsInit));
+    RegisterDocumented<CreateTableFunctionInfo>(loader, TableFunction("decision_errors", {}, ErrorsScan, ErrorsBind, ErrorsInit));
 }
 }

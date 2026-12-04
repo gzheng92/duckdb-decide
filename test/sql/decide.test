@@ -140,3 +140,12 @@ query I
 SELECT decision_eval_binary(l, p) IS NULL FROM (SELECT NULL::BOOLEAN l, 0.5 p);
 ----
 true
+
+# Every decide function has a description, named parameters, and an example in duckdb_functions().
+query II
+SELECT count(DISTINCT function_name),
+       count(*) FILTER (WHERE description IS NULL OR len(examples) = 0
+                        OR len(list_filter(parameters, lambda p: p LIKE 'col%')) > 0)
+FROM duckdb_functions() WHERE function_name LIKE 'decision%';
+----
+14	0

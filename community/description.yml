@@ -1,7 +1,7 @@
 extension:
   name: decide
   description: Filter, classify, and score text with OpenAI Decisions, TypeSafe Jev, or Cloudflare Clef
-  version: 0.3.0
+  version: 0.3.1
   language: C++
   build: cmake
   license: MIT
