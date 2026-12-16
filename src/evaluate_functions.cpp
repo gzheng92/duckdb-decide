@@ -4,6 +4,8 @@
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "evaluate.hpp"
+#include "function_docs.hpp"
+#include "duckdb/parser/parsed_data/create_aggregate_function_info.hpp"
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -376,7 +378,7 @@ static AggregateFunction Make(const char *name, vector<LogicalType> args, Logica
                                FunctionNullHandling::DEFAULT_NULL_HANDLING, nullptr, bind, StateDestroy<ROWS>);
     function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
     function.SetFallible();
-    return function;
+    return Named(std::move(function));
 }
 } // namespace
 
@@ -386,13 +388,13 @@ void RegisterEvaluateFunctions(ExtensionLoader &loader) {
     binary.AddFunction(Make<BinaryRows>("decision_eval_binary", {B, D}, BinaryType(), UpdateBinaryProb, Finalize<BinaryRows, false>, BindBinary));
     binary.AddFunction(Make<BinaryRows>("decision_eval_binary", {B, D, D}, BinaryType(), UpdateBinaryProb, Finalize<BinaryRows, false>, BindBinary));
     binary.AddFunction(Make<BinaryRows>("decision_eval_binary", {B, B}, BinaryType(), UpdateBinaryDecision, Finalize<BinaryRows, true>, BindBinary));
-    loader.RegisterFunction(binary);
+    RegisterDocumented<CreateAggregateFunctionInfo>(loader, std::move(binary));
     AggregateFunctionSet choice("decision_eval_choice");
     choice.AddFunction(Make<ChoiceRows>("decision_eval_choice", {V, V, L}, ChoiceType(), UpdateChoice, Finalize<ChoiceRows, false>, BindChoice));
     choice.AddFunction(Make<ChoiceRows>("decision_eval_choice", {V, V, L, D}, ChoiceType(), UpdateChoice, Finalize<ChoiceRows, false>, BindChoice));
-    loader.RegisterFunction(choice);
+    RegisterDocumented<CreateAggregateFunctionInfo>(loader, std::move(choice));
     AggregateFunctionSet score("decision_eval_score");
     score.AddFunction(Make<ScoreRows>("decision_eval_score", {V, D, L}, ScoreType(), UpdateScore, Finalize<ScoreRows, false>, BindScore));
-    loader.RegisterFunction(score);
+    RegisterDocumented<CreateAggregateFunctionInfo>(loader, std::move(score));
 }
 } // namespace duckdb

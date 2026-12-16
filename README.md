@@ -25,7 +25,9 @@ need 0.2.2 or later. `decision_dry_run`, option descriptions as a `MAP`, the
 `decision_eval_*` evaluation functions, `decisions_on_error`,
 `decision_errors()`, `decision_answers_detail`, and the typed `decision_answers`,
 which returns a STRUCT instead of JSON text, need 0.3.0 or later; see
-[Upgrading from 0.2](#several-questions-at-once). Check your installed version with
+[Upgrading from 0.2](#several-questions-at-once). From 0.3.1, `duckdb_functions()`
+lists each function's description, parameter names, and an example. Check your
+installed version with
 `SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'decide';`
 and run `UPDATE EXTENSIONS (decide);` to pick up the latest community build.
 
